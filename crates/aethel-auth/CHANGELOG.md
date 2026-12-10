@@ -3,6 +3,13 @@
 All notable changes to this crate are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - Unreleased
+
+- Privileged checks require request binding.
+- Added an atomic file-journal nonce store.
+- Cached verifications are invalidated when trust changes.
+- Requires aethel-core 0.8.0.
+
 ## [0.4.0] - 2026-11-16
 
 Breaking. Revocation reaches login and step-up and gains a per-delegation
