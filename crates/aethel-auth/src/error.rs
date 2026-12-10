@@ -58,6 +58,14 @@ pub enum AuthError {
     /// A delegation's principal or delegate key is one the relying party has
     /// seen revoked.
     Revoked,
+    /// A privileged operation requires a request-bound proof (`request_digest`),
+    /// or was given an all-zero placeholder request digest.
+    RequestBindingRequired,
+    /// Cached delegation decision invalidated because trust state (enrolled
+    /// principals, revocations, or trust revision epoch) changed since verification.
+    TrustChanged,
+    /// A validator/settlement key was used in a conflicting agent/delegation role.
+    KeyRoleConflict,
     /// The input could not be parsed at all.
     Malformed,
     /// The nonce store failed. Distinct from a rejection: the
@@ -108,6 +116,15 @@ impl fmt::Display for AuthError {
             AuthError::NotDelegated => write!(f, "delegation does not authorise this"),
             AuthError::NotAuthorised => write!(f, "signer is not entitled to make this statement"),
             AuthError::Revoked => write!(f, "a key in this delegation has been revoked"),
+            AuthError::RequestBindingRequired => {
+                write!(f, "privileged operation requires a non-zero request-bound proof")
+            }
+            AuthError::TrustChanged => {
+                write!(f, "cached delegation invalidated by a trust-state revision change")
+            }
+            AuthError::KeyRoleConflict => {
+                write!(f, "key cannot cross validator, settlement, and delegation domains")
+            }
             AuthError::Malformed => write!(f, "input could not be parsed"),
             AuthError::Store(e) => write!(f, "store failure: {e}"),
         }
@@ -155,6 +172,9 @@ mod tests {
             AuthError::NotDelegated,
             AuthError::NotAuthorised,
             AuthError::Revoked,
+            AuthError::RequestBindingRequired,
+            AuthError::TrustChanged,
+            AuthError::KeyRoleConflict,
             AuthError::Malformed,
         ];
 

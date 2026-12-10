@@ -1,6 +1,6 @@
 [package]
 name = "aethel-auth"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.87"
 description = "Delegated authority for post-quantum agent identities: per-request login proofs, bounded delegation, step-up approval, and succession and revocation statements over aethel-core's ML-DSA-65 identities. Verifier-first: the default build is verification only, with no WASM runtime, wallet or classical asymmetric crypto."
@@ -78,7 +78,7 @@ holder = []
 # builds: cargo picks 0.7.5 for both. An app on pqc-sig 0.4 still builds:
 # pqc-sig 0.4 and 0.5 resolve side by side, and no pqc-sig type is in either
 # crate's public API.
-aethel-core = { version = "0.7.5", default-features = false, features = ["std"] }
+aethel-core = { version = "0.8.0", path = "../../../aethel-core", default-features = false, features = ["std"] }
 
 # Version floor only. This crate never uses ctutils directly. aethel-core
 # reaches it through pqc-sig's ML-DSA (ml-dsa, hybrid-array, digest), on every
@@ -168,3 +168,8 @@ required-features = ["holder"]
 name = "named_approvers"
 path = "tests/named_approvers.rs"
 required-features = ["holder", "serde"]
+
+[[test]]
+name = "v050_hardening_gate"
+path = "tests/v050_hardening_gate.rs"
+required-features = ["holder"]

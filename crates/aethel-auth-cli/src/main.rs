@@ -99,6 +99,13 @@ enum Command {
         passphrase_file: PathBuf,
         #[arg(long, default_value_t = 60)]
         valid_for: u64,
+        /// Optional 32-byte request digest (64 hex chars) binding this proof to a single request.
+        /// Mandatory when `--privileged` is passed.
+        #[arg(long)]
+        request_digest: Option<String>,
+        /// Enforce privileged-operation policy: refuses to sign unless a non-zero `--request-digest` is supplied.
+        #[arg(long)]
+        privileged: bool,
     },
     /// Re-prove control for one specific action.
     StepUp {
@@ -313,10 +320,36 @@ fn run(cli: Cli) -> Result<(), CliError> {
             identity,
             passphrase_file,
             valid_for,
+            request_digest,
+            privileged,
         } => {
+            let parsed_digest = match (privileged, request_digest) {
+                (true, None) => {
+                    return Err(CliError::Usage(
+                        "--privileged login proofs require a non-zero 32-byte --request-digest"
+                            .into(),
+                    ));
+                }
+                (_, Some(hex_digest)) => {
+                    let bytes = decode_key(&hex_digest, "request digest")?;
+                    let arr: [u8; 32] = bytes
+                        .try_into()
+                        .map_err(|_| CliError::Corrupt("request digest is not 32 bytes"))?;
+                    if privileged && arr == [0u8; 32] {
+                        return Err(CliError::Usage(
+                            "--privileged login proofs reject an all-zero --request-digest".into(),
+                        ));
+                    }
+                    Some(arr)
+                }
+                (false, None) => None,
+            };
             let (file, id) = open_identity(&identity, &passphrase_file)?;
             let holder = Holder::new(&id, file.audience_bytes());
-            emit(&holder.login(fresh_nonce(), now(), valid_for))
+            match parsed_digest {
+                Some(digest) => emit(&holder.login_for_request(fresh_nonce(), now(), valid_for, digest)),
+                None => emit(&holder.login(fresh_nonce(), now(), valid_for)),
+            }
         }
 
         Command::StepUp {

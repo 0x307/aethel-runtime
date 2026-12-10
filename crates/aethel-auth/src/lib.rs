@@ -101,16 +101,17 @@ pub mod wire;
 
 pub use approval::{check_approval, Approval};
 pub use delegation::{
-    authorise, verify_delegation, Bounds, Delegation, RemainingObligations, RevokedDelegations,
-    RevokedKeys, VerifiedDelegation,
+    authorise, authorise_privileged, verify_delegation, Bounds, Delegation, RemainingObligations,
+    RevokedDelegations, RevokedKeys, TrustDirectory, TrustRevision, VerifiedDelegation,
 };
 pub use error::{AuthError, StoreError};
 #[cfg(feature = "holder")]
 pub use holder::{revoke_as_authority, Holder};
-pub use nonce::{InMemoryNonceStore, NonceStore};
+pub use nonce::{FileJournalNonceStore, InMemoryNonceStore, NonceStore};
 pub use proof::{
-    key_fingerprint, verify_login, verify_login_for_request, verify_step_up, AuthMethod,
-    AuthStrength, AuthenticatedIdentity, LoginProof, StepUpProof, VerifyParams,
+    compute_request_digest, key_fingerprint, verify_login, verify_login_for_request,
+    verify_privileged_login, verify_privileged_step_up, verify_step_up, AuthMethod, AuthStrength,
+    AuthenticatedIdentity, LoginProof, RequestBoundIdentity, StepUpProof, VerifyParams,
     MAX_AGE_CEILING_SECS, NONCE_SKEW_SECS,
 };
 pub use statements::{

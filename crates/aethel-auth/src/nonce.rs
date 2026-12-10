@@ -113,6 +113,314 @@ impl NonceStore for InMemoryNonceStore {
     }
 }
 
+// ── Persistent crash-safe atomic file-journal NonceStore ─────────────────────
+
+const JOURNAL_MAGIC: &[u8; 8] = b"AETNONC1";
+const JOURNAL_RECORD_LEN: usize = 32 + 8 + 8;
+
+fn journal_record_tag(nonce: &[u8; 32], expires_at: u64) -> [u8; 8] {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    use sha3::Shake256;
+
+    let mut h = Shake256::default();
+    h.update(b"aethel-auth/nonce-journal-rec/v1");
+    h.update(nonce);
+    h.update(&expires_at.to_be_bytes());
+    let mut tag = [0u8; 8];
+    h.finalize_xof().read(&mut tag);
+    tag
+}
+
+struct FileLockGuard {
+    lock_path: std::path::PathBuf,
+}
+
+impl FileLockGuard {
+    fn acquire(lock_path: std::path::PathBuf) -> Result<Self, StoreError> {
+        for attempt in 0..400u32 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = f.write_all(&std::process::id().to_le_bytes());
+                    return Ok(Self { lock_path });
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    if attempt < 40 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                Err(e) => {
+                    return Err(StoreError(format!(
+                        "failed to acquire nonce journal lock {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+        Err(StoreError(format!(
+            "timed out acquiring nonce journal lock {}",
+            lock_path.display()
+        )))
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+struct JournalState {
+    seen: std::collections::HashMap<[u8; 32], u64>,
+    offset: u64,
+}
+
+/// Persistent, crash-safe, cross-replica atomic file-backed [`NonceStore`].
+///
+/// Appends 48-byte integrity-tagged records (`nonce ‖ expires_at_be ‖ shake256_tag8`)
+/// under an exclusive `<path>.lock` cross-process guard and flushes to stable storage
+/// via `File::sync_data()` before returning `Ok(true)`. Replays across concurrent
+/// threads, sibling replica instances sharing the journal path, and process restarts
+/// are deterministically rejected.
+pub struct FileJournalNonceStore {
+    path: std::path::PathBuf,
+    lock_path: std::path::PathBuf,
+    state: std::sync::Mutex<JournalState>,
+}
+
+impl FileJournalNonceStore {
+    /// Open (or create) a persistent nonce journal at `path`, loading all nonces
+    /// with `expires_at > now` and repairing any torn crash tail record.
+    pub fn open(path: impl Into<std::path::PathBuf>, now: u64) -> Result<Self, StoreError> {
+        let path = path.into();
+        let mut lock_os = path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_os);
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| StoreError(format!("create nonce dir: {e}")))?;
+            }
+        }
+
+        let _guard = FileLockGuard::acquire(lock_path.clone())?;
+        let mut state = JournalState {
+            seen: std::collections::HashMap::new(),
+            offset: 0,
+        };
+        Self::sync_from_disk_locked(&path, &mut state, Some(now), true)?;
+
+        Ok(Self {
+            path,
+            lock_path,
+            state: std::sync::Mutex::new(state),
+        })
+    }
+
+    fn sync_from_disk_locked(
+        path: &std::path::Path,
+        state: &mut JournalState,
+        evict_before: Option<u64>,
+        repair_torn_tail: bool,
+    ) -> Result<std::fs::File, StoreError> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| StoreError(format!("open nonce journal {}: {e}", path.display())))?;
+
+        let len = file
+            .metadata()
+            .map_err(|e| StoreError(format!("stat nonce journal: {e}")))?
+            .len();
+
+        if len == 0 {
+            file.write_all(JOURNAL_MAGIC)
+                .and_then(|()| file.sync_data())
+                .map_err(|e| StoreError(format!("init nonce journal header: {e}")))?;
+            state.offset = JOURNAL_MAGIC.len() as u64;
+            return Ok(file);
+        }
+
+        if state.offset == 0 {
+            if len < JOURNAL_MAGIC.len() as u64 {
+                return Err(StoreError("corrupt nonce journal magic header".into()));
+            }
+            let mut magic = [0u8; 8];
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_exact(&mut magic))
+                .map_err(|e| StoreError(format!("read nonce journal magic: {e}")))?;
+            if &magic != JOURNAL_MAGIC {
+                return Err(StoreError("invalid nonce journal magic header".into()));
+            }
+            state.offset = JOURNAL_MAGIC.len() as u64;
+        }
+
+        if len < state.offset {
+            // Compaction replaced the file; reload from header.
+            state.seen.clear();
+            state.offset = JOURNAL_MAGIC.len() as u64;
+        }
+
+        let unread = (len - state.offset) as usize;
+        let full_records = unread / JOURNAL_RECORD_LEN;
+        let rem = unread % JOURNAL_RECORD_LEN;
+
+        file.seek(SeekFrom::Start(state.offset))
+            .map_err(|e| StoreError(format!("seek nonce journal: {e}")))?;
+
+        let mut rec = [0u8; JOURNAL_RECORD_LEN];
+        for i in 0..full_records {
+            file.read_exact(&mut rec)
+                .map_err(|e| StoreError(format!("read nonce record: {e}")))?;
+            let mut nonce = [0u8; 32];
+            nonce.copy_from_slice(&rec[..32]);
+            let expires_at = u64::from_be_bytes(rec[32..40].try_into().unwrap());
+            let tag: [u8; 8] = rec[40..48].try_into().unwrap();
+            if tag != journal_record_tag(&nonce, expires_at) {
+                let is_last = i + 1 == full_records && rem == 0;
+                if repair_torn_tail && is_last {
+                    let valid_end = state.offset;
+                    file.set_len(valid_end)
+                        .and_then(|()| file.sync_data())
+                        .map_err(|e| StoreError(format!("truncate torn record: {e}")))?;
+                    return Ok(file);
+                }
+                return Err(StoreError("corrupt record in nonce journal".into()));
+            }
+            state.offset += JOURNAL_RECORD_LEN as u64;
+            if evict_before.is_none_or(|cutoff| expires_at > cutoff) {
+                state
+                    .seen
+                    .entry(nonce)
+                    .and_modify(|e| *e = (*e).max(expires_at))
+                    .or_insert(expires_at);
+            }
+        }
+
+        if rem != 0 {
+            if repair_torn_tail {
+                file.set_len(state.offset)
+                    .and_then(|()| file.sync_data())
+                    .map_err(|e| StoreError(format!("truncate partial tail: {e}")))?;
+            } else {
+                return Err(StoreError("partial record observed in nonce journal".into()));
+            }
+        }
+
+        if let Some(cutoff) = evict_before {
+            state.seen.retain(|_, exp| *exp > cutoff);
+        }
+
+        Ok(file)
+    }
+
+    /// Compact the on-disk journal by dropping entries with `expires_at <= now`
+    /// via atomic temp-file write + `sync_data()` + rename.
+    pub fn compact(&self, now: u64) -> Result<usize, StoreError> {
+        use std::io::Write;
+
+        let _guard = FileLockGuard::acquire(self.lock_path.clone())?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| StoreError("nonce store mutex poisoned".into()))?;
+        let _ = Self::sync_from_disk_locked(&self.path, &mut state, Some(now), true)?;
+
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(".compact.tmp");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+
+        {
+            let mut tmp = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| StoreError(format!("open compact temp: {e}")))?;
+            tmp.write_all(JOURNAL_MAGIC)
+                .map_err(|e| StoreError(format!("write compact magic: {e}")))?;
+            for (nonce, &expires_at) in &state.seen {
+                let tag = journal_record_tag(nonce, expires_at);
+                let mut rec = [0u8; JOURNAL_RECORD_LEN];
+                rec[..32].copy_from_slice(nonce);
+                rec[32..40].copy_from_slice(&expires_at.to_be_bytes());
+                rec[40..48].copy_from_slice(&tag);
+                tmp.write_all(&rec)
+                    .map_err(|e| StoreError(format!("write compact record: {e}")))?;
+            }
+            tmp.sync_data()
+                .map_err(|e| StoreError(format!("sync compact journal: {e}")))?;
+        }
+
+        std::fs::rename(&tmp_path, &self.path)
+            .map_err(|e| StoreError(format!("rename compacted journal: {e}")))?;
+        state.offset =
+            JOURNAL_MAGIC.len() as u64 + (state.seen.len() * JOURNAL_RECORD_LEN) as u64;
+        Ok(state.seen.len())
+    }
+
+    /// Count of active nonces currently loaded in memory.
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .expect("nonce store mutex poisoned")
+            .seen
+            .len()
+    }
+
+    /// Whether no active nonces are currently loaded in memory.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl NonceStore for FileJournalNonceStore {
+    async fn claim(&self, nonce: &[u8; 32], expires_at: u64) -> Result<bool, StoreError> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let _guard = FileLockGuard::acquire(self.lock_path.clone())?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| StoreError("nonce store mutex poisoned".into()))?;
+        let mut file = Self::sync_from_disk_locked(&self.path, &mut state, None, true)?;
+
+        if state.seen.contains_key(nonce) {
+            return Ok(false);
+        }
+
+        let tag = journal_record_tag(nonce, expires_at);
+        let mut rec = [0u8; JOURNAL_RECORD_LEN];
+        rec[..32].copy_from_slice(nonce);
+        rec[32..40].copy_from_slice(&expires_at.to_be_bytes());
+        rec[40..48].copy_from_slice(&tag);
+
+        file.seek(SeekFrom::Start(state.offset))
+            .and_then(|_| file.write_all(&rec))
+            .and_then(|()| file.sync_data())
+            .map_err(|e| StoreError(format!("append nonce journal: {e}")))?;
+
+        state.offset += JOURNAL_RECORD_LEN as u64;
+        state.seen.insert(*nonce, expires_at);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

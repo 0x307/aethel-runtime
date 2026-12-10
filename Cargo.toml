@@ -18,7 +18,7 @@ members = ["crates/aethel-auth", "crates/aethel-auth-cli"]
 
 [package]
 name = "aethel-vault"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.87"
 description = "Post-quantum wallet vault for Rust and WASM. Thin `signer` mode (default) authorizes EIP-3009/x402 USDC transfers under a caller-supplied ECDSA-capable `SettlementSigner` and signs the intent with ML-DSA-65; confidential internal balances (`fhe-state` feature) are held and transferred as ciphertext the vault never decrypts. Vault IDs derive from aethel-core anonymous identities."
@@ -138,7 +138,8 @@ zeroize = { version = "1.7", features = ["zeroize_derive"], optional = true }
 # `plp`/`credential`/`signing`/`wire` modules are no_std + alloc, matching
 # this crate's own no_std-style module bodies.
 [dependencies.aethel-core]
-version = "0.7.5"
+version = "0.8.0"
+path = "../aethel-core"
 default-features = false
 optional = false
 
