@@ -173,6 +173,9 @@ jobs:
       - name: Test (holder)
         run: cargo test --locked -p aethel-auth --features holder
 
+      - name: Test (holder, hybrid, audience)
+        run: cargo test --locked -p aethel-auth --features holder,hybrid,audience
+
       - name: Test (holder, legacy number arrays)
         run: cargo test --locked -p aethel-auth --features holder,legacy-number-arrays
 
@@ -213,9 +216,49 @@ jobs:
           tar xzf target/package/aethel-auth-*.crate -C /tmp/aethel-auth-pkg
           cd "$(find /tmp/aethel-auth-pkg -mindepth 1 -maxdepth 1 -type d)"
           cargo test --features holder
+          cargo test --all-features
+
+  # The canonical audience is built once and has to give the same answer
+  # everywhere: in Rust, in the desktop app and in the seller's Worker. The
+  # JavaScript binding lives in Verify's verify-core; this job proves the Rust
+  # code it wraps builds for WASM and passes the shared vector file
+  # (crates/aethel-auth/tests/vectors/audience_v1.json) there too, the same
+  # file the native test reads. `--locked` also pins the wasm-bindgen version
+  # wasm-pack downloads to the one in Cargo.lock.
+  aethel-auth-wasm:
+    name: aethel-auth audience vectors (wasm32, Node)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (fresh clone, no cache)
+        uses: actions/checkout@v4
+
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
+
+      - name: Install Rust toolchain (fresh, no cache, wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build aethel-auth with the audience feature for wasm32
+        run: cargo build --locked -p aethel-auth --features audience --target wasm32-unknown-unknown
+
+      # Run from the crate's directory: given a path argument, wasm-pack
+      # hands the arguments after `--` to the test binary instead of to cargo.
+      - name: Run the shared audience vectors under Node
+        working-directory: crates/aethel-auth
+        run: wasm-pack test --node -- --locked --features audience --test audience_wasm
 
   aethel-auth-msrv:
-    name: aethel-auth MSRV (1.87)
+    name: aethel-auth MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (fresh clone, no cache)
@@ -226,8 +269,8 @@ jobs:
           TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
         run: bash .github/scripts/siblings.sh
 
-      - name: Install Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@1.89
 
       - name: cargo check on the declared MSRV
         run: cargo check --locked -p aethel-auth --all-features

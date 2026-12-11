@@ -51,6 +51,7 @@ fn check<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
         b"transfer",
         Some(5),
         NOW,
+        false,
     )?;
     let verified = VerifiedDelegation::verify(
         delegation,
@@ -59,6 +60,7 @@ fn check<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
         revoked_keys,
         revoked_ids,
         NOW,
+        false,
     )?;
     verified.recheck(AUDIENCE, revoked_keys, revoked_ids, NOW)?;
     let _ = verified.authorise(

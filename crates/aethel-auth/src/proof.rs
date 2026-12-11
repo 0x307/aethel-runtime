@@ -43,11 +43,11 @@
 //! - **Replay protection lives entirely in the nonce store.** See
 //!   [`crate::nonce`], which says what that demands of a deployment.
 
-use aethel_core::signing::verify_with_purpose;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 
-use crate::delegation::RevokedKeys;
+use crate::algorithm::{verify_signature, Algorithm};
+use crate::delegation::{key_is_revoked, RevokedKeys};
 use crate::error::AuthError;
 use crate::nonce::NonceStore;
 use crate::purposes::{AUTH_LOGIN_V1, AUTH_STEP_UP_V1};
@@ -79,7 +79,8 @@ pub enum AuthStrength {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthMethod {
-    /// An ML-DSA-65 login proof verified by this crate.
+    /// A login proof verified by this crate, signed `ML-DSA-65` or
+    /// `ML-DSA-65-ES256`.
     LoginProof,
     /// A step-up: control re-proven for one specific action.
     StepUp,
@@ -93,7 +94,11 @@ pub enum AuthMethod {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedIdentity {
-    /// The ML-DSA-65 public key that signed the proof.
+    /// The public key that signed the proof: 1,952 bytes (`ML-DSA-65`) or
+    /// 2,017 bytes (`ML-DSA-65-ES256`), exactly as the proof carried it. A
+    /// relying party that keys accounts on it should treat the pure and the
+    /// hybrid form of one identity as different keys unless it chooses
+    /// otherwise.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub public_key: Vec<u8>,
     /// The audience the proof was made for, as verified.
@@ -175,7 +180,11 @@ pub fn compute_request_digest(
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginProof {
-    /// ML-DSA-65 public key, 1,952 bytes.
+    /// The signer's algorithm. Signed: it is the first byte of
+    /// [`LoginProof::signing_input`].
+    pub alg: Algorithm,
+    /// The signer's public key: 1,952 bytes for `ML-DSA-65`, 2,017 for
+    /// `ML-DSA-65-ES256`, to match `alg`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub public_key: Vec<u8>,
     /// The relying party this proof is for. Its stable origin, and the thing
@@ -217,8 +226,8 @@ pub struct LoginProof {
         )
     )]
     pub request_digest: Option<[u8; 32]>,
-    /// ML-DSA-65 signature over [`LoginProof::signing_input`], made under
-    /// `AUTH_LOGIN_V1`.
+    /// Signature over [`LoginProof::signing_input`] in the algorithm `alg`
+    /// names, made under `AUTH_LOGIN_V1`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
@@ -237,11 +246,13 @@ pub(crate) fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 impl LoginProof {
     /// The exact bytes the signature covers.
     ///
-    /// The public key is not included: ML-DSA verification already binds the
-    /// key, since the signature is checked *against* it. Adding 1,952 bytes to
-    /// every signed message would buy nothing.
+    /// Starts with the `alg` byte, so the algorithm is signed. The public key
+    /// is not included: verification already binds the key, since the
+    /// signature is checked *against* it. Adding 2,017 bytes to every signed
+    /// message would buy nothing.
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(96 + self.audience.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.audience);
         out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.expires_at.to_be_bytes());
@@ -420,6 +431,11 @@ pub struct VerifyParams<'a> {
     /// valid for a year. Values above [`MAX_AGE_CEILING_SECS`] are treated as
     /// that ceiling.
     pub max_age_secs: u64,
+    /// The verifier's algorithm policy. When true, a statement signed
+    /// `ML-DSA-65` is refused with [`AuthError::AlgorithmNotAccepted`] and
+    /// only `ML-DSA-65-ES256` passes. When false, both pass. The same field
+    /// is read by every entry point that takes these params.
+    pub require_hybrid: bool,
 }
 
 /// Verify a login proof and spend its nonce.
@@ -436,7 +452,13 @@ pub struct VerifyParams<'a> {
 ///
 /// Revocation after the signature, so a caller who cannot sign as a key cannot
 /// learn whether it is revoked, and before the nonce claim, so a revoked key's
-/// proof never spends a nonce.
+/// proof never spends a nonce. It is asked about the key's ML-DSA half, so a
+/// revoked hybrid key also refuses the pure form of the same identity, and
+/// the reverse ([`RevokedKeys`]).
+///
+/// The `require_hybrid` policy in `params` is applied with the signature: a
+/// pure proof is refused with [`AuthError::AlgorithmNotAccepted`] before any
+/// signature work, and so before the nonce is claimed.
 ///
 /// The nonce claim **last**, after the signature and the revocation check have
 /// passed. That ordering is deliberate and is the opposite of what a
@@ -551,21 +573,18 @@ async fn verify_login_inner<R: RevokedKeys + ?Sized, N: NonceStore>(
         }
     }
 
-    let verified = verify_with_purpose(
+    verify_signature(
+        proof.alg,
+        params.require_hybrid,
         &proof.public_key,
         AUTH_LOGIN_V1,
         &proof.signing_input(),
         &proof.signature,
-    )
-    .map_err(|_| AuthError::Malformed)?;
-
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
+    )?;
 
     // After the signature, so only the key's own holder learns it is revoked,
     // and before the nonce claim, so a revoked key's proof spends no nonce.
-    if revoked.is_revoked(&proof.public_key) {
+    if key_is_revoked(revoked, &proof.public_key) {
         return Err(AuthError::Revoked);
     }
 
@@ -616,7 +635,11 @@ async fn verify_login_inner<R: RevokedKeys + ?Sized, N: NonceStore>(
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepUpProof {
-    /// ML-DSA-65 public key of whoever is consenting. For approving a
+    /// The signer's algorithm. Signed: it is the first byte of
+    /// [`StepUpProof::signing_input`].
+    pub alg: Algorithm,
+    /// Public key of whoever is consenting: 1,952 bytes for `ML-DSA-65`,
+    /// 2,017 for `ML-DSA-65-ES256`, to match `alg`. For approving a
     /// delegated request above its threshold, that is the delegation's
     /// **principal**, not the agent that logged in; see
     /// [`crate::check_approval`].
@@ -640,16 +663,17 @@ pub struct StepUpProof {
     /// presented for another.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::array32"))]
     pub action_digest: [u8; 32],
-    /// ML-DSA-65 signature over [`StepUpProof::signing_input`], under
-    /// `AUTH_STEP_UP_V1`.
+    /// Signature over [`StepUpProof::signing_input`] in the algorithm `alg`
+    /// names, under `AUTH_STEP_UP_V1`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
 
 impl StepUpProof {
-    /// The exact bytes the signature covers.
+    /// The exact bytes the signature covers. Starts with the `alg` byte.
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128 + self.audience.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.audience);
         out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.expires_at.to_be_bytes());
@@ -689,21 +713,18 @@ pub async fn verify_step_up<R: RevokedKeys + ?Sized, N: NonceStore>(
         return Err(AuthError::ActionMismatch);
     }
 
-    let verified = verify_with_purpose(
+    verify_signature(
+        proof.alg,
+        params.require_hybrid,
         &proof.public_key,
         AUTH_STEP_UP_V1,
         &proof.signing_input(),
         &proof.signature,
-    )
-    .map_err(|_| AuthError::Malformed)?;
-
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
+    )?;
 
     // After the signature, so only the key's own holder learns it is revoked,
     // and before the nonce claim, so a revoked key's proof spends no nonce.
-    if revoked.is_revoked(&proof.public_key) {
+    if key_is_revoked(revoked, &proof.public_key) {
         return Err(AuthError::Revoked);
     }
 

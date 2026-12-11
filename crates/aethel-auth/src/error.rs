@@ -68,6 +68,13 @@ pub enum AuthError {
     KeyRoleConflict,
     /// The input could not be parsed at all.
     Malformed,
+    /// The statement's signature algorithm was refused: the verifier's
+    /// `require_hybrid` policy does not accept `ML-DSA-65`, or the statement
+    /// named an algorithm this crate does not know (an `alg` byte other than
+    /// `0x01` and `0x02`). Distinct from [`AuthError::Malformed`] and from
+    /// [`AuthError::BadSignature`]: the statement was understood and its
+    /// signature was never judged.
+    AlgorithmNotAccepted,
     /// The nonce store failed. Distinct from a rejection: the
     /// check did not complete, so nothing was decided.
     Store(StoreError),
@@ -126,6 +133,9 @@ impl fmt::Display for AuthError {
                 write!(f, "key cannot cross validator, settlement, and delegation domains")
             }
             AuthError::Malformed => write!(f, "input could not be parsed"),
+            AuthError::AlgorithmNotAccepted => {
+                write!(f, "signature algorithm is not accepted")
+            }
             AuthError::Store(e) => write!(f, "store failure: {e}"),
         }
     }
@@ -176,6 +186,7 @@ mod tests {
             AuthError::TrustChanged,
             AuthError::KeyRoleConflict,
             AuthError::Malformed,
+            AuthError::AlgorithmNotAccepted,
         ];
 
         for e in &rejections {

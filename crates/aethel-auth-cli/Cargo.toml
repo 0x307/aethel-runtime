@@ -2,7 +2,7 @@
 name = "aethel-auth-cli"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 description = "Terminal signer for aethel-auth. Holds an identity, produces login proofs, step-ups, delegations and revocation and succession statements, and arranges HTSS social recovery."
 authors = ["Ed Johnson"]
 license = "Apache-2.0"

@@ -36,6 +36,7 @@ fn params() -> VerifyParams<'static> {
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: 300,
+        require_hybrid: false,
     }
 }
 
@@ -84,7 +85,10 @@ fn gate_1_privileged_operations_require_non_zero_request_binding() {
         .unwrap_err(),
         AuthError::RequestBindingRequired
     );
-    assert!(nonces.is_empty(), "rejected unbound proof must spend no nonce");
+    assert!(
+        nonces.is_empty(),
+        "rejected unbound proof must spend no nonce"
+    );
 
     // 2. All-zero server request digest is rejected with RequestBindingRequired.
     let bound_zero = agent_holder.login_for_request([0x32u8; 32], NOW - 5, 60, [0u8; 32]);
@@ -124,6 +128,7 @@ fn gate_1_privileged_operations_require_non_zero_request_binding() {
             b"governance/rotate",
             Some(1),
             NOW,
+            false,
         )
         .unwrap_err(),
         AuthError::RequestMismatch,
@@ -141,6 +146,7 @@ fn gate_1_privileged_operations_require_non_zero_request_binding() {
         b"governance/rotate",
         Some(1),
         NOW,
+        false,
     )
     .expect("matching request digest authorises");
     assert!(obligations.is_clear());
@@ -260,7 +266,7 @@ fn gate_3_cached_delegation_invalidates_immediately_on_trust_changes_and_role_co
     );
     assert_eq!(
         trust
-            .verify_delegation(&bad_delegation, AUDIENCE, NOW)
+            .verify_delegation(&bad_delegation, AUDIENCE, NOW, false)
             .unwrap_err(),
         AuthError::KeyRoleConflict
     );
@@ -276,7 +282,7 @@ fn gate_3_cached_delegation_invalidates_immediately_on_trust_changes_and_role_co
     );
 
     let cached = trust
-        .verify_delegation(&good_delegation, AUDIENCE, NOW)
+        .verify_delegation(&good_delegation, AUDIENCE, NOW, false)
         .expect("valid delegation verified at current trust revision");
     assert!(trust
         .authorise_cached(&cached, AUDIENCE, &agent.public_key(), b"trade", None, NOW)
@@ -297,7 +303,7 @@ fn gate_3_cached_delegation_invalidates_immediately_on_trust_changes_and_role_co
 
     // Re-verifying under new_rev succeeds for principal_a, then removing principal_a fails closed.
     let refreshed = trust
-        .verify_delegation(&good_delegation, AUDIENCE, NOW)
+        .verify_delegation(&good_delegation, AUDIENCE, NOW, false)
         .expect("re-verification under new trust revision succeeds");
     trust.remove_principal(&principal_a.public_key());
     assert_eq!(
@@ -315,7 +321,7 @@ fn gate_3_cached_delegation_invalidates_immediately_on_trust_changes_and_role_co
     );
     assert_eq!(
         trust
-            .verify_delegation(&good_delegation, AUDIENCE, NOW)
+            .verify_delegation(&good_delegation, AUDIENCE, NOW, false)
             .unwrap_err(),
         AuthError::NotAuthorised
     );

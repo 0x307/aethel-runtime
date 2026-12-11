@@ -27,7 +27,7 @@ use serde::{Deserializer, Serializer};
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn encode(bytes: &[u8]) -> String {
+pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -43,7 +43,7 @@ fn encode(bytes: &[u8]) -> String {
 
 /// Strict: returns bytes only for the canonical spelling, the one `encode`
 /// produces. Padding, non-zero trailing bits and anything else are refused.
-fn decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let out = decode_any(text)?;
     (encode(&out) == text).then_some(out)
 }

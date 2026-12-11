@@ -3,12 +3,61 @@
 All notable changes to this crate are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.5.0] - Unreleased
+## [Unreleased]
 
-- Privileged checks require request binding.
-- Added an atomic file-journal nonce store.
-- Cached verifications are invalidated when trust changes.
-- Requires aethel-core 0.8.0.
+## [0.5.0] - 2026-12-10
+
+Breaking. **Every signed byte changes, so 0.3 and 0.4 statements are refused**, with or
+without the new `hybrid` feature. Re-sign and re-encode anything stored. The 0.4 line gets
+security patches for 6 months from today. Requires aethel-core 0.8.0 and Rust 1.89.
+
+### Breaking
+
+- **Every statement names its algorithm.** A new `alg: Algorithm` field on `LoginProof`,
+  `StepUpProof`, `Delegation`, `Approval`, `Revocation`, `Succession` and
+  `DelegationRevocation` is the first byte of every `signing_input()` and the `"alg"` member
+  in JSON. Wire version 3 for every type; versions 1 and 2 are refused.
+- **`require_hybrid: bool`** is a new field of `VerifyParams` and a trailing argument of
+  `verify_delegation`, `authorise`, `authorise_privileged`, `VerifiedDelegation::verify`,
+  `verify_at_revision`, `TrustDirectory::verify_delegation`, `verify_revocation`,
+  `verify_succession`, `retired_key` and `verify_delegation_revocation`. Pass `false` unless
+  you accept only hybrid signatures.
+- **`RevokedKeys::is_revoked` takes an `MlDsaHalf`** instead of `&[u8]`, so revoking a key
+  refuses both its pure and hybrid forms. Every custom store fails to compile and needs a
+  look: use `half.matches(stored_key)`, or store halves and compare `half.as_bytes()`.
+- **Keys inside a statement are exactly 1,952 or 2,017 bytes**, else `Malformed`.
+- **`Delegation::id()` no longer covers the signature.** Every id from 0.4 changes: re-key
+  running totals and revocation lists.
+- A delegation has one layout and one purpose, `AUTH_DELEGATION_V1`, with or without
+  approvers.
+
+### Added
+
+- **`hybrid` feature**, off by default: `ML-DSA-65-ES256` (ML-DSA-65 beside ECDSA P-256,
+  both must verify; `draft-ietf-jose-pq-composite-sigs-07`), with `Holder::new_hybrid` and
+  `revoke_as_authority_hybrid`. A build without it refuses a hybrid statement with
+  `AuthError::AlgorithmNotAccepted`. `Holder::new` stays pure ML-DSA-65.
+- **Request binding for privileged operations:** `verify_privileged_login`,
+  `verify_privileged_step_up`, `RequestBoundIdentity`, `authorise_privileged` and
+  `compute_request_digest`.
+- **`TrustDirectory` and `TrustRevision`:** a cached `VerifiedDelegation` is refused once
+  the relying party's trust state changes. A forbidden key is forbidden in both forms.
+- **`FileJournalNonceStore`:** nonces that survive restarts, shared by processes on one
+  machine through an operating-system file lock. Keep the journal on a local disk.
+- **`audience` feature**, off by default: one canonical spelling for an audience
+  (`aethel_auth::audience`), adding the `idna` dependency.
+- `Algorithm`, `MlDsaHalf`, `ml_dsa_half`, `ML_DSA_65_KEY_LEN`, `ES256_COMPOSITE_KEY_LEN`
+  and `AuthError::AlgorithmNotAccepted`.
+- Fuzz targets for `authorise` and the binary decoders.
+
+### Known limits
+
+- `authorise` and `check_approval` do not require request binding or a `TrustDirectory`;
+  use the privileged functions where you need them.
+- A request digest does not by itself tie `action` or `amount` to the request. The relying
+  party derives all of them from the request it received.
+- `FileJournalNonceStore` compaction does not fsync the directory.
+- AI-reviewed, fuzzed, scanned; not a third-party audit.
 
 ## [0.4.0] - 2026-11-16
 

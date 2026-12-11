@@ -56,11 +56,20 @@ fn grant(principal: &Identity, delegate: &Identity, approvers: Vec<Vec<u8>>) -> 
 }
 
 fn approve(signer: &Identity, d: &Delegation, nonce: u8) -> Approval {
-    Holder::new(signer, AUDIENCE).approve(d, &REQUEST, b"pay", 500, [nonce; 32], NOW - 1, 60)
+    Holder::new(signer, AUDIENCE).approve(
+        d,
+        &REQUEST,
+        b"pay",
+        500,
+        [nonce; 32],
+        NOW - 1,
+        60,
+    )
 }
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: 300,
@@ -177,6 +186,7 @@ fn an_approver_cannot_revoke_the_delegation() {
 
     let sign_as = |signer: &Identity, claimed_signer: Vec<u8>| {
         let mut rev = DelegationRevocation {
+            alg: aethel_auth::Algorithm::MlDsa65,
             principal_key: claimed_signer,
             audience: AUDIENCE.to_vec(),
             delegation_id: d.id(),
@@ -191,16 +201,16 @@ fn an_approver_cannot_revoke_the_delegation() {
 
     // The approver signs, as itself.
     assert_eq!(
-        verify_delegation_revocation(&sign_as(&a, a.public_key()), &d, AUDIENCE),
+        verify_delegation_revocation(&sign_as(&a, a.public_key()), &d, AUDIENCE, false),
         Err(AuthError::NotAuthorised)
     );
     // The approver signs, claiming to be the principal.
     assert_eq!(
-        verify_delegation_revocation(&sign_as(&a, owner.public_key()), &d, AUDIENCE),
+        verify_delegation_revocation(&sign_as(&a, owner.public_key()), &d, AUDIENCE, false),
         Err(AuthError::BadSignature)
     );
     // Control: the principal's own revocation passes.
-    verify_delegation_revocation(&sign_as(&owner, owner.public_key()), &d, AUDIENCE)
+    verify_delegation_revocation(&sign_as(&owner, owner.public_key()), &d, AUDIENCE, false)
         .expect("the principal");
 }
 
@@ -210,8 +220,12 @@ fn an_approver_cannot_sign_a_delegation_for_the_principal() {
     let at = |d: &Delegation| authorise_with_principals(&owner.public_key())(d);
 
     // The approver delegates as itself: not an enrolled principal.
-    let by_a =
-        Holder::new(&a, AUDIENCE).delegate_to(agent.public_key(), bounds(), NOW - 10, NOW + 3600);
+    let by_a = Holder::new(&a, AUDIENCE).delegate_to(
+        agent.public_key(),
+        bounds(),
+        NOW - 10,
+        NOW + 3600,
+    );
     assert_eq!(at(&by_a), Err(AuthError::NotAuthorised));
 
     // The approver signs but names the principal as the signer.
@@ -238,6 +252,7 @@ fn authorise_with_principals(
             b"pay",
             Some(50),
             NOW,
+            false,
         )
     }
 }
@@ -257,6 +272,7 @@ fn an_approver_is_not_the_delegate() {
             b"pay",
             Some(50),
             NOW,
+            false,
         )
         .map(|_| ())
     };
@@ -265,34 +281,38 @@ fn an_approver_is_not_the_delegate() {
     assert_eq!(as_delegate(&agent.public_key()), Ok(()));
 }
 
-// ---- version 1 and version 2 ---------------------------------------------------
+// ---- one layout, with the approver list always signed ---------------------------
 
 #[test]
-fn empty_approvers_is_version_1_exactly_as_delegate_to_signs_it() {
+fn empty_approvers_is_exactly_what_delegate_to_signs() {
     let (owner, agent) = (identity(1), identity(2));
     let holder = Holder::new(&owner, AUDIENCE);
     let plain = holder.delegate_to(agent.public_key(), bounds(), NOW - 10, NOW + 3600);
     let empty = grant(&owner, &agent, Vec::new());
     assert_eq!(plain, empty);
     assert_eq!(plain.id(), empty.id());
-    assert_eq!(plain.to_bytes()[..2], [0x01, 0x01]);
-    verify_delegation(&plain, AUDIENCE, NOW).expect("v1 verifies");
+    // One wire version, whether or not approvers are named.
+    assert_eq!(plain.to_bytes()[..2], [0x01, 0x03]);
+    verify_delegation(&plain, AUDIENCE, NOW, false).expect("no approvers verifies");
 }
 
 #[test]
-fn approvers_make_a_version_2_delegation() {
+fn approvers_are_the_signed_tail_of_the_delegation() {
     let (owner, agent, a) = (identity(1), identity(2), identity(3));
     let v1 = grant(&owner, &agent, Vec::new());
     let v2 = grant(&owner, &agent, vec![a.public_key()]);
-    assert_eq!(v2.to_bytes()[..2], [0x01, 0x02]);
+    assert_eq!(v2.to_bytes()[..2], [0x01, 0x03]);
     assert_ne!(v1.id(), v2.id());
-    // The signed bytes are the v1 bytes, then the count and each approver.
-    let mut expected = v1.signing_input();
+    // The signed bytes are the no-approver bytes up to the count, then the
+    // count and each approver. An empty list is a count of 0.
+    let none = v1.signing_input();
+    assert_eq!(none[none.len() - 4..], 0u32.to_be_bytes());
+    let mut expected = none[..none.len() - 4].to_vec();
     expected.extend_from_slice(&1u32.to_be_bytes());
     expected.extend_from_slice(&(a.public_key().len() as u32).to_be_bytes());
     expected.extend_from_slice(&a.public_key());
     assert_eq!(v2.signing_input(), expected);
-    verify_delegation(&v2, AUDIENCE, NOW).expect("v2 verifies");
+    verify_delegation(&v2, AUDIENCE, NOW, false).expect("one approver verifies");
 }
 
 #[test]
@@ -302,11 +322,11 @@ fn a_version_1_delegation_cannot_be_upgraded_without_a_new_signature() {
     let mut upgraded = v1.clone();
     upgraded.bounds.approvers = vec![a.public_key()];
     assert_eq!(
-        verify_delegation(&upgraded, AUDIENCE, NOW),
+        verify_delegation(&upgraded, AUDIENCE, NOW, false),
         Err(AuthError::BadSignature)
     );
     // Control: the original verifies.
-    verify_delegation(&v1, AUDIENCE, NOW).expect("v1");
+    verify_delegation(&v1, AUDIENCE, NOW, false).expect("v1");
 }
 
 #[test]
@@ -316,18 +336,18 @@ fn a_version_2_delegation_cannot_be_downgraded_without_a_new_signature() {
     let mut downgraded = v2.clone();
     downgraded.bounds.approvers.clear();
     assert_eq!(
-        verify_delegation(&downgraded, AUDIENCE, NOW),
+        verify_delegation(&downgraded, AUDIENCE, NOW, false),
         Err(AuthError::BadSignature)
     );
     // Control: the original verifies.
-    verify_delegation(&v2, AUDIENCE, NOW).expect("v2");
+    verify_delegation(&v2, AUDIENCE, NOW, false).expect("v2");
 }
 
-/// The two versions are separated by purpose as well as by bytes: a signature
-/// made under the other version's purpose never verifies, even over the right
-/// bytes.
+/// A delegation is signed under `AUTH_DELEGATION_V1` whether or not it names
+/// approvers. The 0.4 purpose for delegations with approvers is retired: a
+/// signature made under it never verifies, even over the right bytes.
 #[test]
-fn a_delegation_signature_under_the_other_versions_purpose_is_refused() {
+fn a_delegation_signature_under_the_retired_v2_purpose_is_refused() {
     let (owner, agent, a) = (identity(1), identity(2), identity(3));
     let resign = |d: &Delegation, purpose: &[u8]| {
         let mut r = d.clone();
@@ -339,18 +359,15 @@ fn a_delegation_signature_under_the_other_versions_purpose_is_refused() {
     let v1 = grant(&owner, &agent, Vec::new());
     let v2 = grant(&owner, &agent, vec![a.public_key()]);
 
-    // v2 bytes under the v1 purpose, and v1 bytes under the v2 purpose.
-    assert_eq!(
-        verify_delegation(&resign(&v2, AUTH_DELEGATION_V1), AUDIENCE, NOW),
-        Err(AuthError::BadSignature)
-    );
-    assert_eq!(
-        verify_delegation(&resign(&v1, AUTH_DELEGATION_V2), AUDIENCE, NOW),
-        Err(AuthError::BadSignature)
-    );
-    // Control: each under its own purpose verifies.
-    verify_delegation(&resign(&v2, AUTH_DELEGATION_V2), AUDIENCE, NOW).expect("v2/V2");
-    verify_delegation(&resign(&v1, AUTH_DELEGATION_V1), AUDIENCE, NOW).expect("v1/V1");
+    for d in [&v1, &v2] {
+        assert_eq!(
+            verify_delegation(&resign(d, AUTH_DELEGATION_V2), AUDIENCE, NOW, false),
+            Err(AuthError::BadSignature)
+        );
+        // Control: under the one purpose in use, it verifies.
+        verify_delegation(&resign(d, AUTH_DELEGATION_V1), AUDIENCE, NOW, false)
+            .expect("signed under V1");
+    }
 }
 
 // ---- limits ---------------------------------------------------------------------
@@ -363,7 +380,7 @@ fn keys(n: u8) -> Vec<Vec<u8>> {
 fn eight_distinct_approvers_pass() {
     let (owner, agent) = (identity(1), identity(2));
     let d = grant(&owner, &agent, keys(8));
-    verify_delegation(&d, AUDIENCE, NOW).expect("8 distinct keys");
+    verify_delegation(&d, AUDIENCE, NOW, false).expect("8 distinct keys");
 }
 
 #[test]
@@ -371,7 +388,7 @@ fn nine_approvers_are_malformed() {
     let (owner, agent) = (identity(1), identity(2));
     let d = grant(&owner, &agent, keys(9));
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW),
+        verify_delegation(&d, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
 }
@@ -383,7 +400,7 @@ fn a_duplicate_approver_is_malformed() {
     list.push(list[0].clone());
     let d = grant(&owner, &agent, list);
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW),
+        verify_delegation(&d, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
 }
@@ -395,7 +412,7 @@ fn an_empty_approver_key_is_malformed() {
     list.push(Vec::new());
     let d = grant(&owner, &agent, list);
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW),
+        verify_delegation(&d, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
 }
@@ -407,7 +424,7 @@ fn the_principal_as_approver_is_malformed() {
     list.push(owner.public_key());
     let d = grant(&owner, &agent, list);
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW),
+        verify_delegation(&d, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
 }
@@ -419,7 +436,7 @@ fn the_delegate_as_approver_is_malformed() {
     list.push(agent.public_key());
     let d = grant(&owner, &agent, list);
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW),
+        verify_delegation(&d, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
 }
@@ -433,7 +450,7 @@ fn the_limits_are_checked_before_the_signature() {
     let mut d = grant(&owner, &agent, keys(9));
     d.signature = vec![0xAA; 16];
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW),
+        verify_delegation(&d, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
     // Control: 8 approvers with the same unusable signature get past the
@@ -441,7 +458,7 @@ fn the_limits_are_checked_before_the_signature() {
     let mut ok = grant(&owner, &agent, keys(8));
     ok.signature = vec![0xAA; 16];
     assert_ne!(
-        verify_delegation(&ok, AUDIENCE, NOW),
+        verify_delegation(&ok, AUDIENCE, NOW, false),
         Err(AuthError::Malformed)
     );
 }

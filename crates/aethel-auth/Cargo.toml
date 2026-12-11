@@ -2,8 +2,8 @@
 name = "aethel-auth"
 version = "0.5.0"
 edition = "2021"
-rust-version = "1.87"
-description = "Delegated authority for post-quantum agent identities: per-request login proofs, bounded delegation, step-up approval, and succession and revocation statements over aethel-core's ML-DSA-65 identities. Verifier-first: the default build is verification only, with no WASM runtime, wallet or classical asymmetric crypto."
+rust-version = "1.89"
+description = "Delegated authority for post-quantum agent identities: per-request login proofs, bounded delegation, step-up approval, and succession and revocation statements over aethel-core's ML-DSA-65 identities, with an opt-in ML-DSA-65-ES256 hybrid. Verifier-first: the default build is verification only, with no ECDSA, wallet or WASM runtime."
 authors = ["Ed Johnson"]
 license = "Apache-2.0"
 repository = "https://github.com/0x307/aethel-runtime"
@@ -61,11 +61,26 @@ legacy-number-arrays = ["serde"]
 
 # `holder` — produce those statements rather than check them.
 #
-# Adds no dependency: signing needs `aethel_core::signing::Identity`, which is
-# already here. The gate is not about cost, it is a guardrail — a server that
-# reaches for a builder is doing something it should not, and this makes that
-# a compile error rather than a code review.
+# Adds one dependency, `p256`, only to name the `p256::SecretKey` that
+# `Holder::new` takes as the ECDSA half of a hybrid key. It is the same
+# `p256` aethel-core's `composite` feature (always on here) already links, so
+# the graph holds one copy. Signing itself goes through
+# `aethel_core::signing::Identity`. The gate is a guardrail more than a cost:
+# a server that reaches for a builder is doing something it should not, and
+# this makes that a compile error rather than a code review.
 holder = []
+# `hybrid`: sign and verify ML-DSA-65-ES256 (ML-DSA beside ECDSA P-256, both
+# must verify). Off by default. Without it a hybrid statement is refused.
+hybrid = ["dep:p256", "aethel-core/composite"]
+
+# `audience`: the canonical audience form: `aethel_auth::audience`.
+#
+# Off by default, and the only feature that adds a dependency (`idna`, for
+# internationalised host names to punycode). A verifier compares audiences
+# byte for byte and never needs it; it belongs to the two places an audience
+# is created, the seller's pin and the owner's grant. See the README.
+audience = ["dep:idna"]
+
 
 [dependencies]
 # `default-features = false` plus `std` keeps the component and enclave
@@ -73,11 +88,12 @@ holder = []
 # nothing else. 0.7.2 is the first release that registers this crate's
 # purposes; an older 0.7 resolves and then fails to compile.
 #
-# The floor is 0.7.5, the release that moves aethel-core to pqc-sig 0.5 with
-# byte-identical outputs. An app that asks for aethel-core "0.7.4" still
-# builds: cargo picks 0.7.5 for both. An app on pqc-sig 0.4 still builds:
-# pqc-sig 0.4 and 0.5 resolve side by side, and no pqc-sig type is in either
-# crate's public API.
+# The floor is 0.8.0 (full-length context tags). Composite signing is through
+# `Identity` behind `composite`. That feature is on in every build, because
+# a verifier checks hybrid statements: it adds P-256 verification (through
+# pqc-sig's `jose-composite`) and nothing else classical. An app on
+# pqc-sig 0.4 still builds: pqc-sig 0.4 and 0.5 resolve side by side, and no
+# pqc-sig type is in this crate's public API.
 aethel-core = { version = "0.8.0", path = "../../../aethel-core", default-features = false, features = ["std"] }
 
 # Version floor only. This crate never uses ctutils directly. aethel-core
@@ -101,7 +117,28 @@ subtle = { version = "2.6", default-features = false }
 
 serde = { version = "1.0", features = ["derive"], optional = true }
 
+# Names `p256::SecretKey` for `Holder::new`, behind `holder` only. The same
+# version and features aethel-core's `composite` feature uses, so there is one
+# `p256` in the graph. Nothing here signs or verifies with it directly.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+
+# Host names to punycode (UTS 46), for the `audience` feature only. Pure Rust.
+# The parser around it is hand written; this does the one thing that should not
+# be re-implemented, the Unicode mapping and the `xn--` encoding.
+idna = { version = "1.1", default-features = false, features = ["std", "compiled_data"], optional = true }
+
+
+
+
+
 [dev-dependencies]
+
+# The low-S check (`signature_is_low_s`) on the signatures the holder makes.
+# The `jose-composite` feature is already on in the graph, through
+# aethel-core's `composite`; naming it here makes the test's own import not
+# depend on that.
+pqc-sig = { version = "0.6.0", default-features = false, features = ["jose-composite"] }
+
 # Only for the wire-format test. Not a runtime dependency: the canonical
 # encoding is length-prefixed bytes, and nothing this crate verifies is JSON.
 serde_json = "1.0"
@@ -109,6 +146,19 @@ serde_json = "1.0"
 # Benchmarks. In `benches/`, run by `cargo bench`, with a baseline and a
 # statistical model. `default-features = false` drops the plotting stack.
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+# Property tests for the audience canonicaliser, native only: proptest's random
+# number generator needs a getrandom backend that wasm32-unknown-unknown does
+# not have by default, and the WASM test runs the shared vectors, not these.
+# `default-features = false` drops the fork and timeout machinery.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+# The audience vectors run natively and under wasm-bindgen-test, from one file.
+# The wasm runner is a dev-dependency on wasm32 only, so a native build never
+# compiles it, and it is never a runtime dependency of the crate.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [[bench]]
 name = "authority"
@@ -125,6 +175,16 @@ path = "tests/holder_roundtrip.rs"
 required-features = ["holder"]
 
 [[test]]
+name = "hybrid"
+path = "tests/hybrid.rs"
+required-features = ["holder", "hybrid", "serde"]
+
+[[test]]
+name = "holder_hybrid"
+path = "tests/holder_hybrid.rs"
+required-features = ["holder", "hybrid"]
+
+[[test]]
 name = "wire_json"
 path = "tests/wire_json.rs"
 required-features = ["holder"]
@@ -132,7 +192,7 @@ required-features = ["holder"]
 [[test]]
 name = "compat_f43ef88"
 path = "tests/compat_f43ef88.rs"
-required-features = ["serde"]
+required-features = ["serde", "holder"]
 
 [[test]]
 name = "approval"
@@ -147,12 +207,12 @@ required-features = ["holder"]
 [[test]]
 name = "gen_vectors"
 path = "tests/gen_vectors.rs"
-required-features = ["holder", "serde"]
+required-features = ["holder", "hybrid", "serde"]
 
 [[test]]
 name = "wire_binary"
 path = "tests/wire_binary.rs"
-required-features = ["holder", "serde"]
+required-features = ["holder", "hybrid", "serde"]
 
 [[test]]
 name = "delegation_revocation"
@@ -170,6 +230,25 @@ path = "tests/named_approvers.rs"
 required-features = ["holder", "serde"]
 
 [[test]]
+name = "audience"
+path = "tests/audience.rs"
+required-features = ["audience"]
+
+[[test]]
+name = "audience_wasm"
+path = "tests/audience_wasm.rs"
+required-features = ["audience"]
+
+[[test]]
+name = "audience_delegation"
+path = "tests/audience_delegation.rs"
+required-features = ["audience", "holder"]
+
+[[test]]
 name = "v050_hardening_gate"
 path = "tests/v050_hardening_gate.rs"
+required-features = ["holder"]
+
+[[test]]
+name = "merge_hardening"
 required-features = ["holder"]

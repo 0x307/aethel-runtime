@@ -13,6 +13,34 @@ pub fn identity(seed: u8) -> Identity {
     Identity::generate(&[seed; 32]).expect("32 bytes of entropy")
 }
 
+/// The P-256 key of the party whose identity seed is `seed`.
+pub fn es256(seed: u8) -> p256::SecretKey {
+    let mut d = [0u8; 32];
+    for (i, b) in d.iter_mut().enumerate() {
+        *b = seed.wrapping_add(i as u8).wrapping_add(0x80);
+    }
+    p256::SecretKey::from_slice(&d).expect("a scalar in range")
+}
+
+/// Which algorithm a set of values is signed with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// `ML-DSA-65`: 1,952-byte keys everywhere.
+    Pure,
+    /// `ML-DSA-65-ES256`: 2,017-byte keys everywhere, delegate and approvers
+    /// included.
+    Hybrid,
+}
+
+/// The key a party is known by under `kind`.
+pub fn key_of(kind: Kind, seed: u8) -> Vec<u8> {
+    let id = identity(seed);
+    match kind {
+        Kind::Pure => id.public_key(),
+        Kind::Hybrid => id.composite_public_key(&es256(seed)).as_bytes().to_vec(),
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -59,26 +87,41 @@ impl Value {
     }
 }
 
-/// Version 2 delegations (they name approvers), and an approval signed by a
-/// named approver. Kept apart from [`values`] so `wire_v1.json` is untouched.
-pub fn values_v2() -> Vec<(&'static str, &'static str, Value)> {
-    let principal = identity(0x11);
-    let delegate = identity(0x22);
-    let approver_a = identity(0x55);
-    let approver_b = identity(0x66);
-    let approver_c = identity(0x77);
-    let holder = Holder::new(&principal, AUDIENCE);
+/// Two values per type: one minimal, one with every optional field set. A
+/// delegation revocation has no optional field, so its two differ in value.
+/// Delegations that name approvers, and an approval by a named approver, are
+/// added to the list.
+pub fn values() -> Vec<(&'static str, &'static str, Value)> {
+    values_of(Kind::Pure)
+}
+
+/// The same values, signed hybrid.
+pub fn values_hybrid() -> Vec<(&'static str, &'static str, Value)> {
+    values_of(Kind::Hybrid)
+}
+
+pub fn values_of(kind: Kind) -> Vec<(&'static str, &'static str, Value)> {
+    let holder_for = |seed: u8| {
+        let id = Box::leak(Box::new(identity(seed)));
+        match kind {
+            Kind::Pure => Holder::new(id, AUDIENCE),
+            Kind::Hybrid => Holder::new_hybrid(id, Box::leak(Box::new(es256(seed))), AUDIENCE),
+        }
+    };
+    let holder = holder_for(0x11);
+    let delegate_key = key_of(kind, 0x22);
+    let (key_a, key_b, key_c) = (key_of(kind, 0x55), key_of(kind, 0x66), key_of(kind, 0x77));
     let (nb, exp) = (1_800_000_000, 1_800_003_600);
 
     let d_one = holder.delegate_to_with_approvers(
-        delegate.public_key(),
+        delegate_key.clone(),
         Bounds::default(),
-        vec![approver_a.public_key()],
+        vec![key_a.clone()],
         nb,
         exp,
     );
-    let d_full = holder.delegate_to_with_approvers(
-        delegate.public_key(),
+    let d_approvers = holder.delegate_to_with_approvers(
+        delegate_key.clone(),
         Bounds {
             actions: vec![b"pay".to_vec(), b"refund".to_vec(), b"read".to_vec()],
             max_per_invocation: Some(10_000),
@@ -87,16 +130,12 @@ pub fn values_v2() -> Vec<(&'static str, &'static str, Value)> {
             approval_required_above: Some(100),
             approvers: Vec::new(),
         },
-        vec![
-            approver_a.public_key(),
-            approver_b.public_key(),
-            approver_c.public_key(),
-        ],
+        vec![key_a.clone(), key_b.clone(), key_c.clone()],
         nb,
         exp,
     );
-    let a_by_approver = Holder::new(&approver_a, AUDIENCE).approve(
-        &d_full,
+    let a_by_approver = holder_for(0x55).approve(
+        &d_approvers,
         &[0x45; 32],
         b"refund",
         1_000,
@@ -105,36 +144,9 @@ pub fn values_v2() -> Vec<(&'static str, &'static str, Value)> {
         60,
     );
 
-    vec![
-        (
-            "delegation_v2_one_approver",
-            "delegation",
-            Value::Delegation(d_one),
-        ),
-        (
-            "delegation_v2_full",
-            "delegation",
-            Value::Delegation(d_full),
-        ),
-        (
-            "approval_by_named_approver",
-            "approval",
-            Value::Approval(a_by_approver),
-        ),
-    ]
-}
-
-/// Two values per type: one minimal, one with every optional field set. A
-/// delegation revocation has no optional field, so its two differ in value.
-pub fn values() -> Vec<(&'static str, &'static str, Value)> {
-    let principal = identity(0x11);
-    let delegate = identity(0x22);
-    let holder = Holder::new(&principal, AUDIENCE);
-    let (nb, exp) = (1_800_000_000, 1_800_003_600);
-
-    let d_min = holder.delegate_to(delegate.public_key(), Bounds::default(), nb, exp);
+    let d_min = holder.delegate_to(delegate_key.clone(), Bounds::default(), nb, exp);
     let d_full = holder.delegate_to(
-        delegate.public_key(),
+        delegate_key.clone(),
         Bounds {
             actions: vec![b"pay".to_vec(), b"refund".to_vec(), b"read".to_vec()],
             max_per_invocation: Some(10_000),
@@ -183,6 +195,21 @@ pub fn values() -> Vec<(&'static str, &'static str, Value)> {
             "delegation_revocation_full",
             "delegation_revocation",
             Value::Revocation(r_full),
+        ),
+        (
+            "delegation_one_approver",
+            "delegation",
+            Value::Delegation(d_one),
+        ),
+        (
+            "delegation_three_approvers",
+            "delegation",
+            Value::Delegation(d_approvers),
+        ),
+        (
+            "approval_by_named_approver",
+            "approval",
+            Value::Approval(a_by_approver),
         ),
     ]
 }

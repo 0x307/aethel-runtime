@@ -34,6 +34,7 @@ fn identity(seed: u8) -> Identity {
 
 fn params(audience: &[u8]) -> VerifyParams<'_> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: audience,
         now: NOW,
         max_age_secs: MAX_AGE,
@@ -120,7 +121,7 @@ fn a_principal_delegates_to_an_agent() {
         NOW + 3600,
     );
 
-    verify_delegation(&delegation, CONSOLE, NOW).expect("round trip");
+    verify_delegation(&delegation, CONSOLE, NOW, false).expect("round trip");
 
     let no_revocations: &[Vec<u8>] = &[];
     let obligations = authorise(
@@ -133,6 +134,7 @@ fn a_principal_delegates_to_an_agent() {
         b"transfer",
         Some(300),
         NOW,
+        false,
     )
     .expect("within bounds");
 
@@ -225,10 +227,10 @@ fn a_holder_revokes_itself_and_an_authority_revokes_another() {
     let holder = Holder::new(&holder_id, CONSOLE);
 
     let mine = holder.revoke_self(NOW);
-    verify_revocation(&mine, CONSOLE, &[]).expect("a holder needs nobody's permission");
+    verify_revocation(&mine, CONSOLE, &[], false).expect("a holder needs nobody's permission");
 
     let theirs = revoke_as_authority(&authority_id, holder.public_key(), CONSOLE, NOW);
-    verify_revocation(&theirs, CONSOLE, &[authority_id.public_key()])
+    verify_revocation(&theirs, CONSOLE, &[authority_id.public_key()], false)
         .expect("a recognised authority may remove authority");
 }
 
@@ -239,7 +241,7 @@ fn a_holder_names_its_successor() {
     let old = Holder::new(&old_id, CONSOLE);
 
     let succession = old.name_successor(new_id.public_key(), NOW);
-    verify_succession(&succession, CONSOLE).expect("round trip");
+    verify_succession(&succession, CONSOLE, false).expect("round trip");
 }
 
 #[test]

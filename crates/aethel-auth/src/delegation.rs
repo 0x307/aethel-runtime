@@ -70,11 +70,10 @@
 //! correlation surface and makes revocation a graph problem rather than a
 //! lookup. If a chain is ever wanted, it should be designed on purpose.
 
-use aethel_core::signing::verify_with_purpose;
-
+use crate::algorithm::{check_key, ml_dsa_half, verify_signature, Algorithm, MlDsaHalf};
 use crate::error::AuthError;
 use crate::proof::{push_len_prefixed, shake256_32, RequestBoundIdentity};
-use crate::purposes::{AUTH_DELEGATION_V1, AUTH_DELEGATION_V2};
+use crate::purposes::AUTH_DELEGATION_V1;
 use subtle::ConstantTimeEq;
 
 /// Monotonic revision counter tracking changes to a relying party's trust state
@@ -151,11 +150,21 @@ impl TrustDirectory {
     /// Register a validator consensus or wallet settlement public key that MUST
     /// NEVER appear as an agent delegation principal, delegate, or approver.
     /// Bumps [`Self::revision`].
-    pub fn forbid_external_domain_key(&mut self, public_key: Vec<u8>) -> Result<TrustRevision, AuthError> {
-        if self.principals.contains(&public_key) {
+    pub fn forbid_external_domain_key(
+        &mut self,
+        public_key: Vec<u8>,
+    ) -> Result<TrustRevision, AuthError> {
+        if self
+            .principals
+            .iter()
+            .any(|p| ml_dsa_half(p) == ml_dsa_half(&public_key))
+        {
             return Err(AuthError::KeyRoleConflict);
         }
-        if self.forbidden_validator_or_settlement_keys.insert(public_key) {
+        if self
+            .forbidden_validator_or_settlement_keys
+            .insert(public_key)
+        {
             self.revision = self.revision.next();
         }
         Ok(self.revision)
@@ -164,7 +173,7 @@ impl TrustDirectory {
     /// Enrol a principal public key. Refuses keys registered in validator or
     /// settlement domains with [`AuthError::KeyRoleConflict`]. Bumps [`Self::revision`].
     pub fn enroll_principal(&mut self, principal_key: Vec<u8>) -> Result<TrustRevision, AuthError> {
-        if self.forbidden_validator_or_settlement_keys.contains(&principal_key) {
+        if self.is_forbidden(&principal_key) {
             return Err(AuthError::KeyRoleConflict);
         }
         if !self.principals.contains(&principal_key) {
@@ -202,14 +211,22 @@ impl TrustDirectory {
         self.revision
     }
 
+    /// A pure key and a hybrid key of one identity share their ML-DSA half, so
+    /// forbidding either form forbids both, as revocation does.
+    fn is_forbidden(&self, key: &[u8]) -> bool {
+        self.forbidden_validator_or_settlement_keys
+            .iter()
+            .any(|f| ml_dsa_half(f) == ml_dsa_half(key))
+    }
+
     fn ensure_no_domain_conflict(&self, delegation: &Delegation) -> Result<(), AuthError> {
-        if self.forbidden_validator_or_settlement_keys.contains(&delegation.principal_key)
-            || self.forbidden_validator_or_settlement_keys.contains(&delegation.delegate_key)
+        if self.is_forbidden(&delegation.principal_key)
+            || self.is_forbidden(&delegation.delegate_key)
             || delegation
                 .bounds
                 .approvers
                 .iter()
-                .any(|a| self.forbidden_validator_or_settlement_keys.contains(a))
+                .any(|a| self.is_forbidden(a))
         {
             return Err(AuthError::KeyRoleConflict);
         }
@@ -223,6 +240,7 @@ impl TrustDirectory {
         delegation: &Delegation,
         expected_audience: &[u8],
         now: u64,
+        require_hybrid: bool,
     ) -> Result<VerifiedDelegation, AuthError> {
         self.ensure_no_domain_conflict(delegation)?;
         VerifiedDelegation::verify_at_revision(
@@ -233,6 +251,7 @@ impl TrustDirectory {
             &self.revoked_delegations,
             self.revision,
             now,
+            require_hybrid,
         )
     }
 
@@ -248,13 +267,9 @@ impl TrustDirectory {
         amount: Option<u128>,
         now: u64,
     ) -> Result<RemainingObligations, AuthError> {
-        if self.forbidden_validator_or_settlement_keys.contains(cached.principal_key())
-            || self.forbidden_validator_or_settlement_keys.contains(cached.delegate_key())
-            || cached
-                .bounds
-                .approvers
-                .iter()
-                .any(|a| self.forbidden_validator_or_settlement_keys.contains(a))
+        if self.is_forbidden(cached.principal_key())
+            || self.is_forbidden(cached.delegate_key())
+            || cached.bounds.approvers.iter().any(|a| self.is_forbidden(a))
         {
             return Err(AuthError::KeyRoleConflict);
         }
@@ -312,8 +327,37 @@ pub const MAX_APPROVERS: usize = 8;
 ///
 /// [`authorise`] asks it about both keys of a delegation. Implemented for a
 /// slice or `Vec` of keys, for `std`'s `HashSet` and `BTreeSet` of keys, and
-/// for any `Fn(&[u8]) -> bool`, so a relying party can answer from its own
-/// store.
+/// for any `Fn(MlDsaHalf<'_>) -> bool`, so a relying party can answer from its
+/// own store.
+///
+/// # Revocation is about the ML-DSA half
+///
+/// A key is either a pure ML-DSA-65 key (1,952 bytes) or a hybrid key (2,017
+/// bytes: those 1,952 bytes, then a P-256 point). The ML-DSA half of a hybrid
+/// key can sign pure statements on its own, so revoking one form has to refuse
+/// the other. **This crate therefore asks `is_revoked` about an
+/// [`MlDsaHalf`]**, a typed value that is always exactly the 1,952-byte half
+/// of the key being checked and cannot be built from anything else.
+///
+/// The method takes that type, and not a byte slice, on purpose. In 0.4 it took
+/// `&[u8]`, and a store that compared that slice with whole stored keys kept
+/// compiling and silently stopped seeing revoked hybrid keys. Now every custom
+/// store fails to compile and has to be revisited. Answer in one of two ways:
+///
+/// - **The store holds whole keys, of either form:** `half.matches(stored)` is
+///   true when the stored key is 1,952 or 2,017 bytes and starts with the half.
+/// - **The store holds halves (1,952-byte entries):** compare
+///   `half.as_bytes()` with them.
+///
+/// The provided implementations for slices, `Vec`, `HashSet` and `BTreeSet` use
+/// `matches`, so it does not matter whether the revoked key was stored in its
+/// pure or its hybrid form. **Cost:** a `HashSet` cannot be asked for a prefix,
+/// so a lookup tries `contains(half)` and, on a miss, reads every entry. A set
+/// that stores halves keeps lookups O(1); a `BTreeSet` is always logarithmic.
+///
+/// Migration from 0.4: `|k: &[u8]| set.contains(k)` becomes
+/// `|h: MlDsaHalf<'_>| set.iter().any(|s| h.matches(s))`, or store halves and
+/// use `|h: MlDsaHalf<'_>| set.contains(h.as_bytes())`.
 ///
 /// Keys are compared as decoded bytes. Never answer this by comparing keys as
 /// text: a store keyed on one text spelling of a key misses the same key
@@ -323,37 +367,59 @@ pub const MAX_APPROVERS: usize = 8;
 /// slice, `&[] as &[Vec<u8>]`. That is a statement about its state, made at
 /// the call, rather than a default nobody chose.
 pub trait RevokedKeys {
-    /// Whether `public_key` has been revoked at this relying party.
-    fn is_revoked(&self, public_key: &[u8]) -> bool;
+    /// Whether a key with this ML-DSA-65 half has been revoked at this
+    /// relying party.
+    fn is_revoked(&self, key: MlDsaHalf<'_>) -> bool;
+}
+
+/// Ask `revoked` about a key by its ML-DSA half, the one way this crate does.
+///
+/// A half is built only from a key of exactly 1,952 or 2,017 bytes. A key of
+/// any other length is never truncated or padded to fit: `revoked` is not
+/// asked about it, and this says `false`. That cannot let a key through,
+/// because every caller refuses such a key as `Malformed` on its own (the
+/// delegation's keys in `verify_delegation`, a signer in `verify_signature`)
+/// and none acts on a key before that check.
+pub(crate) fn key_is_revoked<R: RevokedKeys + ?Sized>(revoked: &R, key: &[u8]) -> bool {
+    MlDsaHalf::of(key).is_some_and(|half| revoked.is_revoked(half))
 }
 
 impl RevokedKeys for [Vec<u8>] {
-    fn is_revoked(&self, public_key: &[u8]) -> bool {
-        self.iter().any(|k| k == public_key)
+    fn is_revoked(&self, key: MlDsaHalf<'_>) -> bool {
+        self.iter().any(|k| key.matches(k))
     }
 }
 
 impl RevokedKeys for Vec<Vec<u8>> {
-    fn is_revoked(&self, public_key: &[u8]) -> bool {
-        self.as_slice().is_revoked(public_key)
+    fn is_revoked(&self, key: MlDsaHalf<'_>) -> bool {
+        self.as_slice().is_revoked(key)
     }
 }
 
-impl<F: Fn(&[u8]) -> bool> RevokedKeys for F {
-    fn is_revoked(&self, public_key: &[u8]) -> bool {
-        self(public_key)
+impl<F: Fn(MlDsaHalf<'_>) -> bool> RevokedKeys for F {
+    fn is_revoked(&self, key: MlDsaHalf<'_>) -> bool {
+        self(key)
     }
 }
 
 impl<S: core::hash::BuildHasher> RevokedKeys for std::collections::HashSet<Vec<u8>, S> {
-    fn is_revoked(&self, public_key: &[u8]) -> bool {
-        self.contains(public_key)
+    fn is_revoked(&self, key: MlDsaHalf<'_>) -> bool {
+        // A pure key stored whole is found by a lookup; anything else needs
+        // the scan, because a hash cannot be asked for a prefix.
+        self.contains(key.as_bytes()) || self.iter().any(|k| key.matches(k))
     }
 }
 
 impl RevokedKeys for std::collections::BTreeSet<Vec<u8>> {
-    fn is_revoked(&self, public_key: &[u8]) -> bool {
-        self.contains(public_key)
+    fn is_revoked(&self, key: MlDsaHalf<'_>) -> bool {
+        // Every stored key that starts with the half sorts at or after the
+        // half itself, and together they are contiguous, so only that run is
+        // read.
+        use core::ops::Bound;
+        let half = key.as_bytes();
+        self.range::<[u8], _>((Bound::Included(half), Bound::Unbounded))
+            .take_while(|k| k.starts_with(half))
+            .any(|k| key.matches(k))
     }
 }
 
@@ -441,27 +507,27 @@ pub struct Bounds {
     /// it need no approval however many there are, so a principal who cares
     /// about the sum sets `max_total` (and `window_secs`) as well.
     pub approval_required_above: Option<u128>,
-    /// ML-DSA-65 keys that may sign an [`crate::Approval`] under this
-    /// delegation **besides the principal**. Empty by default.
+    /// Keys that may sign an [`crate::Approval`] under this delegation
+    /// **besides the principal**. Empty by default. Each is a pure ML-DSA-65
+    /// key (1,952 bytes) or a hybrid key (2,017 bytes), and is identified by
+    /// its exact bytes: a pure key and a hybrid key with the same ML-DSA half
+    /// are different approvers.
     ///
     /// An approver can approve and nothing else: it cannot sign a
     /// delegation, a [`crate::DelegationRevocation`] or any other statement
     /// for the principal, and nothing but [`crate::check_approval`] reads this
-    /// list. A named approver that is in the relying party's revoked keys is
-    /// refused with [`AuthError::Revoked`].
+    /// list. A named approver whose ML-DSA half is in the relying party's
+    /// revoked keys is refused with [`AuthError::Revoked`].
     ///
-    /// **Content picks the version.** An empty list is a version 1
-    /// delegation, byte for byte what 0.3 signs (same signed bytes, purpose
-    /// and id). A non-empty list makes a version 2 delegation, which signs
-    /// the version 1 bytes, then a `u32` BE count and each approver
-    /// length-prefixed, under [`crate::purposes::AUTH_DELEGATION_V2`], with
-    /// its own id label. So adding or removing an approver needs a new
+    /// The list is always signed: the signed block ends with a `u32` BE count
+    /// and each approver length-prefixed, and the count may be 0. There is one
+    /// delegation layout, so adding or removing an approver needs a new
     /// signature: the old one is refused with [`AuthError::BadSignature`].
     ///
     /// Limits, checked by [`verify_delegation`] before the signature, each
-    /// refused with [`AuthError::Malformed`]: at most [`MAX_APPROVERS`], none
-    /// empty, no duplicates, and none equal to the delegation's
-    /// `principal_key` or `delegate_key`.
+    /// refused with [`AuthError::Malformed`]: at most [`MAX_APPROVERS`], each
+    /// exactly 1,952 or 2,017 bytes, no duplicates, and none equal to the
+    /// delegation's `principal_key` or `delegate_key`.
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -477,10 +543,15 @@ pub struct Bounds {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delegation {
-    /// The granting identity's ML-DSA-65 public key, at this relying party.
+    /// The principal's signature algorithm. Signed: it is the first byte of
+    /// [`Delegation::signing_input`].
+    pub alg: Algorithm,
+    /// The granting identity's public key at this relying party: 1,952 bytes
+    /// for `ML-DSA-65`, 2,017 for `ML-DSA-65-ES256`, to match `alg`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub principal_key: Vec<u8>,
-    /// The receiving identity's ML-DSA-65 public key, at this relying party.
+    /// The receiving identity's public key at this relying party: a pure or a
+    /// hybrid key, whatever `alg` says about the principal.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub delegate_key: Vec<u8>,
     /// The relying party this delegation is valid at, and only there.
@@ -492,8 +563,8 @@ pub struct Delegation {
     pub not_before: u64,
     /// Unix seconds. Not valid at or after this.
     pub expires_at: u64,
-    /// ML-DSA-65 signature by the **principal**, under `AUTH_DELEGATION_V1`
-    /// (version 1, no approvers) or `AUTH_DELEGATION_V2` (version 2).
+    /// Signature by the **principal** in the algorithm `alg` names, under
+    /// `AUTH_DELEGATION_V1`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
@@ -505,8 +576,13 @@ impl Delegation {
     /// proof: it is not the key being verified against, so nothing else binds
     /// it, and an unbound delegate field would let anyone substitute
     /// themselves as the recipient.
+    ///
+    /// Starts with the `alg` byte, so a statement cannot be re-labelled as
+    /// another algorithm's. Ends with the `u32` approver count and the
+    /// approvers, which may be none.
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256 + self.audience.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.delegate_key);
         push_len_prefixed(&mut out, &self.audience);
         out.extend_from_slice(&self.not_before.to_be_bytes());
@@ -543,79 +619,61 @@ impl Delegation {
             None => out.push(0),
         }
 
-        // Version 2 only: the version 1 bytes above, untouched, then the
-        // approvers. An empty list appends nothing, so a delegation without
-        // approvers signs exactly what 0.3 signed.
-        if self.is_v2() {
-            out.extend_from_slice(&(self.bounds.approvers.len() as u32).to_be_bytes());
-            for approver in &self.bounds.approvers {
-                push_len_prefixed(&mut out, approver);
-            }
+        // Always present, count first, so an empty list and a list of
+        // approvers cannot be told apart by anything but their bytes.
+        out.extend_from_slice(&(self.bounds.approvers.len() as u32).to_be_bytes());
+        for approver in &self.bounds.approvers {
+            push_len_prefixed(&mut out, approver);
         }
 
         out
     }
 
-    /// Whether this is a version 2 delegation: it names approvers. Content
-    /// alone decides, so there is no version field to disagree with it.
-    pub(crate) fn is_v2(&self) -> bool {
-        !self.bounds.approvers.is_empty()
-    }
-
-    /// The purpose this delegation is signed under: `AUTH_DELEGATION_V1`, or
-    /// `AUTH_DELEGATION_V2` when it names approvers.
+    /// The purpose this delegation is signed under.
     pub(crate) fn purpose(&self) -> &'static [u8] {
-        if self.is_v2() {
-            AUTH_DELEGATION_V2
-        } else {
-            AUTH_DELEGATION_V1
-        }
+        AUTH_DELEGATION_V1
     }
 
     /// A stable 32-byte identifier for this delegation, for a relying party's
     /// own bookkeeping: the running total over `window_secs`, and refusing a
     /// delegation once either of its keys is revoked.
     ///
-    /// `SHAKE-256` over a domain label, the principal key, the signed bytes and
-    /// the signature, each length-prefixed. So it is one id per distinct
-    /// signed statement. The label is `aethel-auth/delegation-id/v1`, or
-    /// `.../v2` for a delegation with approvers.
+    /// `SHAKE-256` over the label `aethel-auth/delegation-id/v3`, the
+    /// principal key and the signed bytes, each length-prefixed. **The
+    /// signature is not in it.** The ECDSA half of a hybrid signature can be
+    /// altered by anyone (`s` replaced by `n - s` still verifies to a
+    /// verifier that does not insist on low-S), so an id that hashed it could
+    /// be changed by a relayer to escape a revocation or to split a running
+    /// total. The id is of what was granted, not of how it was signed.
     ///
     /// # What it is stable over, and what changes it
     ///
-    /// The id depends on the principal key, every signed field (delegate key,
-    /// audience, every bound, `not_before`, `expires_at`) and the signature
-    /// bytes. It does not depend on the JSON spelling, and it does not change
-    /// when the same delegation is read, stored or sent again.
+    /// The id depends on the principal key and every signed field (the
+    /// algorithm, the delegate key, audience, every bound, the approvers,
+    /// `not_before`, `expires_at`). It does not depend on the JSON spelling,
+    /// and it does not change when the same delegation is read, stored or
+    /// sent again.
     ///
-    /// Signing is deterministic: `aethel-core` signs ML-DSA-65 without
-    /// randomness, and so does `Holder::delegate_to`. So the
-    /// same principal signing **identical terms twice gets the same signature
-    /// and the same id**, and the two grants share one running total. That
+    /// Equal terms from the same principal key always give an equal id,
+    /// however they were signed: signing twice, signing with a randomised
+    /// signer, or a relayer altering the signature all leave it unchanged.
+    /// Two grants of identical terms therefore share one running total, which
     /// fails safe: it gives less budget, never more. A principal who wants a
     /// separate budget must change a signed term, for example `not_before`.
     ///
-    /// A delegation signed elsewhere with a randomised ML-DSA signer has a
-    /// different signature for the same terms, and so a different id. Do not
-    /// rely on equal terms meaning an equal id unless you know how it was
-    /// signed.
+    /// The id is not proof of a valid signature. It is computed for a
+    /// delegation that has not been verified; verify before trusting one.
+    /// [`authorise`] refuses a delegation whose signature was altered, even
+    /// though its id is unchanged.
     ///
     /// Not a cross-relying-party identifier: a delegation is valid at one
     /// audience, and so is its id. Do not publish it anywhere that audience
     /// is not.
     pub fn id(&self) -> [u8; 32] {
-        let mut input = Vec::with_capacity(5_600 + self.audience.len());
-        push_len_prefixed(
-            &mut input,
-            if self.is_v2() {
-                b"aethel-auth/delegation-id/v2"
-            } else {
-                b"aethel-auth/delegation-id/v1"
-            },
-        );
+        let mut input = Vec::with_capacity(2_400 + self.audience.len());
+        push_len_prefixed(&mut input, b"aethel-auth/delegation-id/v3");
         push_len_prefixed(&mut input, &self.principal_key);
         push_len_prefixed(&mut input, &self.signing_input());
-        push_len_prefixed(&mut input, &self.signature);
         shake256_32(&input)
     }
 }
@@ -662,9 +720,10 @@ impl RemainingObligations {
 ///
 /// Verifies the principal's signature over the whole statement, including the
 /// delegate key and every bound, so nothing in it can be altered after signing.
-/// A delegation with approvers is checked under `AUTH_DELEGATION_V2`, one
-/// without under `AUTH_DELEGATION_V1`, so neither can be relabelled as the
-/// other. The approver limits ([`Bounds::approvers`]) are checked before the
+/// The signature is checked in the algorithm the delegation names, under
+/// `AUTH_DELEGATION_V1`. With `require_hybrid`, a delegation signed
+/// `ML-DSA-65` is refused with [`AuthError::AlgorithmNotAccepted`]. The keys
+/// and the approver limits ([`Bounds::approvers`]) are checked before the
 /// signature and refused with [`AuthError::Malformed`].
 ///
 /// **This is not enough to act on a delegation.** It checks the signature,
@@ -677,14 +736,38 @@ pub fn verify_delegation(
     delegation: &Delegation,
     expected_audience: &[u8],
     now: u64,
+    require_hybrid: bool,
 ) -> Result<(), AuthError> {
-    if delegation.principal_key.is_empty()
-        || delegation.delegate_key.is_empty()
-        || delegation.signature.is_empty()
-        || delegation.audience.is_empty()
-    {
+    verify_delegation_with(delegation, expected_audience, now, || {
+        verify_signature(
+            delegation.alg,
+            require_hybrid,
+            &delegation.principal_key,
+            delegation.purpose(),
+            &delegation.signing_input(),
+            &delegation.signature,
+        )
+    })
+}
+
+/// [`verify_delegation`] with the signature check supplied by the caller: the
+/// field, audience and window checks, in their order, then `check_signature`.
+/// The checks around the signature exist once.
+pub(crate) fn verify_delegation_with(
+    delegation: &Delegation,
+    expected_audience: &[u8],
+    now: u64,
+    check_signature: impl FnOnce() -> Result<(), AuthError>,
+) -> Result<(), AuthError> {
+    if delegation.signature.is_empty() || delegation.audience.is_empty() {
         return Err(AuthError::Malformed);
     }
+    // The principal key must be the length its algorithm implies, and the
+    // delegate key must be some valid key.
+    if delegation.principal_key.len() != delegation.alg.key_len() {
+        return Err(AuthError::Malformed);
+    }
+    check_key(&delegation.delegate_key)?;
 
     check_approver_limits(delegation)?;
 
@@ -696,19 +779,7 @@ pub fn verify_delegation(
         return Err(AuthError::Expired);
     }
 
-    let verified = verify_with_purpose(
-        &delegation.principal_key,
-        delegation.purpose(),
-        &delegation.signing_input(),
-        &delegation.signature,
-    )
-    .map_err(|_| AuthError::Malformed)?;
-
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
-
-    Ok(())
+    check_signature()
 }
 
 /// The limits on named approvers. Each violation is `Malformed`, and none
@@ -719,7 +790,7 @@ fn check_approver_limits(delegation: &Delegation) -> Result<(), AuthError> {
         return Err(AuthError::Malformed);
     }
     for (i, a) in approvers.iter().enumerate() {
-        if a.is_empty()
+        if check_key(a).is_err()
             || *a == delegation.principal_key
             || *a == delegation.delegate_key
             || approvers[..i].contains(a)
@@ -759,6 +830,11 @@ fn check_approver_limits(delegation: &Delegation) -> Result<(), AuthError> {
 ///   say" and "there is nothing to count" look the same here and only one of
 ///   them is safe. An action that carries no quantity under a bounded
 ///   delegation passes `Some(0)`, which says so.
+/// - `require_hybrid`: when true, a delegation signed `ML-DSA-65` is refused
+///   with [`AuthError::AlgorithmNotAccepted`]. When false, both algorithms
+///   pass. The principal set compares exact key bytes, so a principal set that
+///   holds a hybrid key refuses a pure delegation from the same identity,
+///   whatever this says.
 #[allow(clippy::too_many_arguments)]
 pub fn authorise<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
     delegation: &Delegation,
@@ -770,6 +846,7 @@ pub fn authorise<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
     action: &[u8],
     amount: Option<u128>,
     now: u64,
+    require_hybrid: bool,
 ) -> Result<RemainingObligations, AuthError> {
     VerifiedDelegation::verify(
         delegation,
@@ -778,6 +855,7 @@ pub fn authorise<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
         revoked,
         revoked_delegations,
         now,
+        require_hybrid,
     )?
     .authorise(
         expected_audience,
@@ -857,10 +935,9 @@ impl VerifiedDelegation {
     /// nor the delegation id is revoked, then [`verify_delegation`] (fields,
     /// audience, window, signature). Errors are those of [`authorise`].
     ///
-    /// `principals` is checked here and its canonical digest is recorded on the
-    /// handle; prefer [`Self::verify_at_revision`] + [`Self::authorise_at_revision`]
-    /// (or [`TrustDirectory`]) so trust changes invalidate cached handles
-    /// automatically.
+    /// `principals` is checked here and not again by a re-check, which has no
+    /// such argument. Nor has it `require_hybrid`: the signature is only
+    /// verified here, so the policy is applied here.
     pub fn verify<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
         delegation: &Delegation,
         expected_audience: &[u8],
@@ -868,48 +945,43 @@ impl VerifiedDelegation {
         revoked: &R,
         revoked_delegations: &D,
         now: u64,
+        require_hybrid: bool,
     ) -> Result<Self, AuthError> {
-        Self::verify_inner(
+        Self::verify_with(
             delegation,
+            delegation.id(),
             expected_audience,
             principals,
             revoked,
             revoked_delegations,
-            None,
             now,
+            || {
+                verify_signature(
+                    delegation.alg,
+                    require_hybrid,
+                    &delegation.principal_key,
+                    delegation.purpose(),
+                    &delegation.signing_input(),
+                    &delegation.signature,
+                )
+            },
         )
     }
 
-    /// Verify a delegation at a specific [`TrustRevision`], recording both the
-    /// revision and the canonical `principals` digest on the returned handle.
-    pub fn verify_at_revision<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+    /// [`VerifiedDelegation::verify`] with the delegation id and the signature
+    /// check supplied by the caller. Everything around the signature (the
+    /// principal set, both revoked sets, the fields, the audience, the window)
+    /// is this one function, whichever encoding the delegation came in.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_with<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
         delegation: &Delegation,
+        id: [u8; 32],
         expected_audience: &[u8],
         principals: &[Vec<u8>],
         revoked: &R,
         revoked_delegations: &D,
-        revision: TrustRevision,
         now: u64,
-    ) -> Result<Self, AuthError> {
-        Self::verify_inner(
-            delegation,
-            expected_audience,
-            principals,
-            revoked,
-            revoked_delegations,
-            Some(revision),
-            now,
-        )
-    }
-
-    fn verify_inner<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
-        delegation: &Delegation,
-        expected_audience: &[u8],
-        principals: &[Vec<u8>],
-        revoked: &R,
-        revoked_delegations: &D,
-        verified_revision: Option<TrustRevision>,
-        now: u64,
+        check_signature: impl FnOnce() -> Result<(), AuthError>,
     ) -> Result<Self, AuthError> {
         // Set membership before the signature: both are cheap, and the public
         // error is the same for every refusal, so the order tells a prober
@@ -917,15 +989,14 @@ impl VerifiedDelegation {
         if !principals.contains(&delegation.principal_key) {
             return Err(AuthError::NotAuthorised);
         }
-        let id = delegation.id();
-        if revoked.is_revoked(&delegation.principal_key)
-            || revoked.is_revoked(&delegation.delegate_key)
+        if key_is_revoked(revoked, &delegation.principal_key)
+            || key_is_revoked(revoked, &delegation.delegate_key)
             || revoked_delegations.is_revoked_delegation(&id)
         {
             return Err(AuthError::Revoked);
         }
 
-        verify_delegation(delegation, expected_audience, now)?;
+        verify_delegation_with(delegation, expected_audience, now, check_signature)?;
 
         Ok(Self {
             id,
@@ -936,8 +1007,34 @@ impl VerifiedDelegation {
             not_before: delegation.not_before,
             expires_at: delegation.expires_at,
             principal_set_digest: canonical_principal_set_digest(principals),
-            verified_revision,
+            verified_revision: None,
         })
+    }
+
+    /// Verify a delegation at a specific [`TrustRevision`], recording both the
+    /// revision and the canonical `principals` digest on the returned handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_at_revision<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+        delegation: &Delegation,
+        expected_audience: &[u8],
+        principals: &[Vec<u8>],
+        revoked: &R,
+        revoked_delegations: &D,
+        revision: TrustRevision,
+        now: u64,
+        require_hybrid: bool,
+    ) -> Result<Self, AuthError> {
+        let mut verified = Self::verify(
+            delegation,
+            expected_audience,
+            principals,
+            revoked,
+            revoked_delegations,
+            now,
+            require_hybrid,
+        )?;
+        verified.verified_revision = Some(revision);
+        Ok(verified)
     }
 
     /// Re-check the conditions that can change after `verify`: the audience,
@@ -960,8 +1057,8 @@ impl VerifiedDelegation {
         if now < self.not_before || now >= self.expires_at {
             return Err(AuthError::Expired);
         }
-        if revoked.is_revoked(&self.principal_key)
-            || revoked.is_revoked(&self.delegate_key)
+        if key_is_revoked(revoked, &self.principal_key)
+            || key_is_revoked(revoked, &self.delegate_key)
             || revoked_delegations.is_revoked_delegation(&self.id)
         {
             return Err(AuthError::Revoked);
@@ -1120,6 +1217,7 @@ pub fn authorise_privileged<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Si
     action: &[u8],
     amount: Option<u128>,
     now: u64,
+    require_hybrid: bool,
 ) -> Result<RemainingObligations, AuthError> {
     if bool::from(expected_request_digest.ct_eq(&[0u8; 32])) {
         return Err(AuthError::RequestBindingRequired);
@@ -1140,5 +1238,6 @@ pub fn authorise_privileged<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Si
         action,
         amount,
         now,
+        require_hybrid,
     )
 }

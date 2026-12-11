@@ -11,8 +11,8 @@
 //! a paragraph someone is supposed to remember.
 //!
 //! ```ignore
-//! let console = Holder::new(&console_identity, "https://console.example.com");
-//! let gateway = Holder::new(&gateway_identity, "https://gateway.example.com");
+//! let console = Holder::new_hybrid(&console_identity, &console_es256, "https://console.example.com");
+//! let gateway = Holder::new_hybrid(&gateway_identity, &gateway_es256, "https://gateway.example.com");
 //! ```
 //!
 //! Two identities, because no key should reach two relying parties. Reusing
@@ -20,6 +20,17 @@
 //! services that both see that key can join a holder's activity across them.
 //! The type cannot prevent it, but it can make the correct shape the obvious
 //! one.
+//!
+//! # Hybrid by default
+//!
+//! [`Holder::new`] takes the identity and a P-256 key and signs every
+//! statement `ML-DSA-65-ES256`: the identity's own ML-DSA-65 key plus that
+//! P-256 key, both of which a verifier checks. Its public key is the 2,017-byte
+//! hybrid key. [`Holder::new`] signs pure `ML-DSA-65` and its
+//! public key is the 1,952-byte one. The two forms of one identity are
+//! different keys to a relying party's principal set and approver lists, and
+//! the same key to its revocation, which is about the ML-DSA half. Every
+//! hybrid signature is low-S.
 //!
 //! # No randomness, no clock
 //!
@@ -37,6 +48,7 @@
 
 use aethel_core::signing::Identity;
 
+use crate::algorithm::Algorithm;
 use crate::approval::Approval;
 use crate::delegation::{Bounds, Delegation};
 use crate::proof::{LoginProof, StepUpProof};
@@ -46,36 +58,98 @@ use crate::purposes::{
 };
 use crate::statements::{DelegationRevocation, Revocation, RevokedBy, Succession};
 
+/// The P-256 key of a hybrid holder.
+#[cfg(feature = "hybrid")]
+type Es256 = p256::SecretKey;
+/// Without `hybrid` there is no such key: the type has no values, so a holder
+/// can only be pure.
+#[cfg(not(feature = "hybrid"))]
+enum Es256 {}
+
 /// An identity, and the one relying party it acts at.
 pub struct Holder<'a> {
     identity: &'a Identity,
+    es256: Option<&'a Es256>,
+    public_key: Vec<u8>,
     audience: Vec<u8>,
 }
 
+/// Sign `message` under `purpose` with `identity`, hybrid when `es256` is
+/// given. Every signature in this module goes through here.
+///
+/// Note the argument order: purpose first, then message. Both are `&[u8]`, so
+/// transposing them compiles and signs over the wrong thing. Centralised so
+/// every builder gets it right once.
+fn sign_with(
+    identity: &Identity,
+    es256: Option<&Es256>,
+    purpose: &[u8],
+    message: &[u8],
+) -> Vec<u8> {
+    match es256 {
+        #[cfg(feature = "hybrid")]
+        Some(k) => identity
+            .sign_composite_with_purpose(k, purpose, message)
+            .expect("registry purposes are within MAX_CONTEXT_LEN"),
+        #[cfg(not(feature = "hybrid"))]
+        Some(never) => match *never {},
+        None => identity
+            .sign_with_purpose(purpose, message)
+            .expect("registry purposes are within MAX_CONTEXT_LEN"),
+    }
+}
+
 impl<'a> Holder<'a> {
-    /// Bind `identity` to `audience`.
+    /// Bind `identity` to `audience` and sign pure `ML-DSA-65`. The public key
+    /// is the 1,952-byte ML-DSA-65 key. A verifier with `require_hybrid` set
+    /// refuses these statements.
     ///
-    /// Use a **different identity per audience**. Nothing here enforces it,
-    /// and everything here is shaped to make it the easy choice.
+    /// Use a **different identity per audience**. Nothing here enforces it, and
+    /// everything here is shaped to make it the easy choice.
     pub fn new(identity: &'a Identity, audience: impl Into<Vec<u8>>) -> Self {
         Holder {
             identity,
+            es256: None,
+            public_key: identity.public_key(),
             audience: audience.into(),
         }
     }
 
-    /// The public key a relying party will know this holder by.
+    /// Bind `identity` and its P-256 key `es256` to `audience`. Statements are
+    /// signed `ML-DSA-65-ES256`, the hybrid algorithm, and
+    /// [`Holder::public_key`] is the 2,017-byte hybrid key. Use a different
+    /// P-256 key per audience too. Needs the `hybrid` feature.
+    #[cfg(feature = "hybrid")]
+    pub fn new_hybrid(
+        identity: &'a Identity,
+        es256: &'a p256::SecretKey,
+        audience: impl Into<Vec<u8>>,
+    ) -> Self {
+        Holder {
+            identity,
+            es256: Some(es256),
+            public_key: identity.composite_public_key(es256).as_bytes().to_vec(),
+            audience: audience.into(),
+        }
+    }
+
+    /// The public key a relying party will know this holder by: the ML-DSA-65
+    /// key (1,952 bytes), or the 2,017-byte hybrid key for a hybrid holder.
     pub fn public_key(&self) -> Vec<u8> {
-        self.identity.public_key()
+        self.public_key.clone()
+    }
+
+    /// The algorithm this holder signs with.
+    pub fn algorithm(&self) -> Algorithm {
+        if self.es256.is_some() {
+            Algorithm::MlDsa65Es256
+        } else {
+            Algorithm::MlDsa65
+        }
     }
 
     fn sign(&self, purpose: &[u8], message: &[u8]) -> Vec<u8> {
-        // Note the argument order: purpose first, then message. Both are
-        // `&[u8]`, so transposing them compiles and signs over the wrong
-        // thing. Centralised here so every builder gets it right once.
-        self.identity
-            .sign_with_purpose(purpose, message)
-            .expect("registry purposes are within MAX_CONTEXT_LEN")
+        sign_with(self.identity, self.es256, purpose, message)
     }
 
     /// A login proof, for an agent that re-proves on every request and keeps
@@ -115,6 +189,7 @@ impl<'a> Holder<'a> {
         request_digest: Option<[u8; 32]>,
     ) -> LoginProof {
         let mut proof = LoginProof {
+            alg: self.algorithm(),
             public_key: self.public_key(),
             audience: self.audience.clone(),
             nonce,
@@ -141,6 +216,7 @@ impl<'a> Holder<'a> {
         action_digest: [u8; 32],
     ) -> StepUpProof {
         let mut proof = StepUpProof {
+            alg: self.algorithm(),
             public_key: self.public_key(),
             audience: self.audience.clone(),
             nonce,
@@ -174,6 +250,7 @@ impl<'a> Holder<'a> {
         valid_for_secs: u64,
     ) -> Approval {
         let mut approval = Approval {
+            alg: self.algorithm(),
             approver_key: self.public_key(),
             audience: self.audience.clone(),
             delegation_id: delegation.id(),
@@ -202,6 +279,7 @@ impl<'a> Holder<'a> {
         expires_at: u64,
     ) -> Delegation {
         let mut delegation = Delegation {
+            alg: self.algorithm(),
             principal_key: self.public_key(),
             delegate_key,
             audience: self.audience.clone(),
@@ -217,12 +295,11 @@ impl<'a> Holder<'a> {
     /// As [`Holder::delegate_to`], also naming `approvers`: keys that may sign
     /// an [`Approval`] under this delegation besides this principal.
     ///
-    /// The result is a version 2 delegation, signed under
-    /// `AUTH_DELEGATION_V2`. An empty `approvers` gives exactly what
-    /// `delegate_to` gives (version 1). The limits (at most 8, none empty, no
-    /// duplicates, none equal to the principal or delegate) are not enforced
-    /// here: [`crate::verify_delegation`] refuses a delegation that breaks
-    /// them with [`crate::AuthError::Malformed`].
+    /// An empty `approvers` gives exactly what `delegate_to` gives. The
+    /// limits (at most 8, each 1,952 or 2,017 bytes, no duplicates, none equal
+    /// to the principal or delegate) are not enforced here:
+    /// [`crate::verify_delegation`] refuses a delegation that breaks them with
+    /// [`crate::AuthError::Malformed`].
     pub fn delegate_to_with_approvers(
         &self,
         delegate_key: Vec<u8>,
@@ -252,9 +329,10 @@ impl<'a> Holder<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if this holder's key is not the delegation's `principal_key`: only
-    /// the principal can revoke a delegation, and a statement
-    /// signed by anyone else would be refused by every verifier. Failing here
+    /// Panics if this holder's key is not the delegation's `principal_key`, by
+    /// exact bytes (the pure form of a hybrid principal is not it): only the
+    /// principal can revoke a delegation, and a statement signed by anyone
+    /// else would be refused by every verifier. Failing here
     /// puts the mistake at the call that made it. (The other builders cannot
     /// be misused this way, so none of them has a `Result` to follow; this
     /// one panics rather than invent one.)
@@ -268,6 +346,7 @@ impl<'a> Holder<'a> {
             "only the delegation's principal can revoke it"
         );
         let mut revocation = DelegationRevocation {
+            alg: self.algorithm(),
             principal_key: self.public_key(),
             audience: self.audience.clone(),
             delegation_id: delegation.id(),
@@ -285,6 +364,7 @@ impl<'a> Holder<'a> {
     /// point.
     pub fn revoke_self(&self, issued_at: u64) -> Revocation {
         let mut revocation = Revocation {
+            alg: self.algorithm(),
             subject_key: self.public_key(),
             signer_key: self.public_key(),
             by: RevokedBy::Holder,
@@ -303,6 +383,7 @@ impl<'a> Holder<'a> {
     /// relationship.
     pub fn name_successor(&self, to_key: Vec<u8>, issued_at: u64) -> Succession {
         let mut succession = Succession {
+            alg: self.algorithm(),
             from_key: self.public_key(),
             to_key,
             audience: self.audience.clone(),
@@ -322,22 +403,69 @@ impl<'a> Holder<'a> {
 ///
 /// This only ever **removes** authority, which is why an operator may hold it.
 /// There is deliberately no counterpart that grants any.
+///
+/// Signs `ML-DSA-65-ES256` with the authority's P-256 key `es256`, so the
+/// authority key a relying party recognises is the 2,017-byte hybrid key. See
+/// [`revoke_as_authority`] for the pure form.
+#[cfg(feature = "hybrid")]
+pub fn revoke_as_authority_hybrid(
+    authority: &Identity,
+    es256: &p256::SecretKey,
+    subject_key: Vec<u8>,
+    audience: impl Into<Vec<u8>>,
+    issued_at: u64,
+) -> Revocation {
+    build_authority_revocation(
+        authority,
+        Some(es256),
+        subject_key,
+        audience.into(),
+        issued_at,
+    )
+}
+
+/// As [`revoke_as_authority_hybrid`], signed pure `ML-DSA-65`. The authority key is
+/// the 1,952-byte key, and a verifier with `require_hybrid` refuses it.
 pub fn revoke_as_authority(
     authority: &Identity,
     subject_key: Vec<u8>,
     audience: impl Into<Vec<u8>>,
     issued_at: u64,
 ) -> Revocation {
+    build_authority_revocation(authority, None, subject_key, audience.into(), issued_at)
+}
+
+fn build_authority_revocation(
+    authority: &Identity,
+    es256: Option<&Es256>,
+    subject_key: Vec<u8>,
+    audience: Vec<u8>,
+    issued_at: u64,
+) -> Revocation {
+    let (alg, signer_key) = match es256 {
+        #[cfg(feature = "hybrid")]
+        Some(k) => (
+            Algorithm::MlDsa65Es256,
+            authority.composite_public_key(k).as_bytes().to_vec(),
+        ),
+        #[cfg(not(feature = "hybrid"))]
+        Some(never) => match *never {},
+        None => (Algorithm::MlDsa65, authority.public_key()),
+    };
     let mut revocation = Revocation {
+        alg,
         subject_key,
-        signer_key: authority.public_key(),
+        signer_key,
         by: RevokedBy::Authority,
-        audience: audience.into(),
+        audience,
         issued_at,
         signature: Vec::new(),
     };
-    revocation.signature = authority
-        .sign_with_purpose(AUTH_REVOCATION_V1, &revocation.signing_input())
-        .expect("registry purposes are within MAX_CONTEXT_LEN");
+    revocation.signature = sign_with(
+        authority,
+        es256,
+        AUTH_REVOCATION_V1,
+        &revocation.signing_input(),
+    );
     revocation
 }

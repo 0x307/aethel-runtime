@@ -1,0 +1,40 @@
+[package]
+name = "aethel-runtime-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aethel-auth = { path = "../crates/aethel-auth", features = ["holder", "hybrid"] }
+aethel-core = { version = "0.8.0", path = "../../aethel-core", default-features = false, features = ["std", "composite"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+
+# Not part of the root workspace, and never published.
+[workspace]
+
+[[bin]]
+name = "authorise"
+path = "fuzz_targets/authorise.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "native_statement"
+path = "fuzz_targets/native_statement.rs"
+test = false
+doc = false
+bench = false
+
+# Writes the seed corpus under fuzz/seeds from the same fixed fixtures the
+# targets use: `cargo run --bin gen_seeds` from this directory.
+[[bin]]
+name = "gen_seeds"
+path = "tools/gen_seeds.rs"
+test = false
+doc = false
+bench = false
