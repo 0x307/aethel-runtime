@@ -77,7 +77,11 @@ fn non_canonical_spellings_are_refused_by_default() {
 #[test]
 fn a_proof_in_the_old_number_array_shape_still_reads() {
     let proof = proof();
+    // `legacy-number-arrays` is only about how bytes are spelled. `alg` is
+    // still required, so the old shape here carries it; without it the proof
+    // is refused like any other.
     let old = serde_json::json!({
+        "alg": proof.alg,
         "public_key": proof.public_key,
         "audience": proof.audience,
         "nonce": proof.nonce,
@@ -89,6 +93,12 @@ fn a_proof_in_the_old_number_array_shape_still_reads() {
     assert!(
         old.to_string().contains("\"nonce\":[4,4,"),
         "really the old shape"
+    );
+    let mut no_alg = old.clone();
+    no_alg.as_object_mut().unwrap().remove("alg");
+    assert!(
+        serde_json::from_value::<LoginProof>(no_alg).is_err(),
+        "a missing alg is refused in the old shape too"
     );
     assert_eq!(serde_json::from_value::<LoginProof>(old).unwrap(), proof);
 }
@@ -105,7 +115,12 @@ fn absent_options_and_wrong_lengths_behave() {
     );
     assert_eq!(serde_json::from_str::<LoginProof>(&json).unwrap(), agent);
 
-    let bound = Holder::new(&id, AUDIENCE).login_for_request([8u8; 32], 1_700_000_000, 60, [9; 32]);
+    let bound = Holder::new(&id, AUDIENCE).login_for_request(
+        [8u8; 32],
+        1_700_000_000,
+        60,
+        [9; 32],
+    );
     let bound_json = serde_json::to_string(&bound).unwrap();
     assert!(bound_json.contains("\"request_digest\":\"CQkJ"));
     assert_eq!(

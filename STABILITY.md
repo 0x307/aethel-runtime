@@ -167,6 +167,10 @@ Per §3, tracked here until each item's removal ships (and called out again in
 None active. Breaks taken without a deprecation cycle, each with its migration note in that
 release's `CHANGELOG.md` entry:
 
+- **0.5.0** changes every signed byte (an `alg` field on every statement, with
+  `ML-DSA-65-ES256` hybrid behind the opt-in `hybrid` feature) and `RevokedKeys::is_revoked`
+  takes an `MlDsaHalf`. 0.3 and 0.4 statements are refused. These are §2 breaks in a `0.x`
+  minor (§1).
 - **0.2.0** changed `authorise` and `check_approval`, and **0.3.0** replaced the approval and
   `approval_digest`, under the §3 security exception.
 - **0.4.0**:

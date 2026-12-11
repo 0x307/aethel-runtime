@@ -86,6 +86,7 @@ fn now() -> u64 {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE.as_bytes(),
         now: now(),
         max_age_secs: 300,
@@ -214,6 +215,7 @@ fn an_identity_is_bound_to_one_audience() {
     );
 
     let elsewhere = VerifyParams {
+        require_hybrid: false,
         expected_audience: b"https://gateway.example.com",
         now: now(),
         max_age_secs: 300,

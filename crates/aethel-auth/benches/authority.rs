@@ -48,6 +48,7 @@ fn block_on<F: core::future::Future>(f: F) -> F::Output {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: MAX_AGE,
@@ -155,7 +156,7 @@ fn delegation(c: &mut Criterion) {
     let no_revocations: &[Vec<u8>] = &[];
 
     group.bench_function("verify_delegation", |b| {
-        b.iter(|| verify_delegation(&delegation, AUDIENCE, NOW).expect("verify"))
+        b.iter(|| verify_delegation(&delegation, AUDIENCE, NOW, false).expect("verify"))
     });
 
     group.bench_function("authorise", |b| {
@@ -170,6 +171,7 @@ fn delegation(c: &mut Criterion) {
                 b"transfer",
                 Some(100),
                 NOW,
+                false,
             )
             .expect("authorise")
         })
@@ -193,12 +195,12 @@ fn statements(c: &mut Criterion) {
 
     let succession = holder.name_successor(successor.public_key(), NOW);
     group.bench_function("verify_succession", |b| {
-        b.iter(|| verify_succession(&succession, AUDIENCE).expect("verify"))
+        b.iter(|| verify_succession(&succession, AUDIENCE, false).expect("verify"))
     });
 
     let revocation = holder.revoke_self(NOW);
     group.bench_function("verify_revocation", |b| {
-        b.iter(|| verify_revocation(&revocation, AUDIENCE, &[]).expect("verify"))
+        b.iter(|| verify_revocation(&revocation, AUDIENCE, &[], false).expect("verify"))
     });
 
     group.bench_function("key_fingerprint", |b| {

@@ -30,6 +30,7 @@ fn identity(seed: u8) -> Identity {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: MAX_AGE,
@@ -40,6 +41,7 @@ fn params() -> VerifyParams<'static> {
 
 fn make_step_up(id: &Identity, audience: &[u8], nonce: [u8; 32], action: [u8; 32]) -> StepUpProof {
     let mut proof = StepUpProof {
+        alg: aethel_auth::Algorithm::MlDsa65,
         public_key: id.public_key(),
         audience: audience.to_vec(),
         nonce,
@@ -183,6 +185,7 @@ fn make_delegation(
     bounds: Bounds,
 ) -> Delegation {
     let mut d = Delegation {
+        alg: aethel_auth::Algorithm::MlDsa65,
         principal_key: principal.public_key(),
         delegate_key: delegate.public_key(),
         audience: audience.to_vec(),
@@ -220,6 +223,7 @@ fn authorise_here(
         action,
         amount,
         now,
+        false,
     )
 }
 
@@ -269,7 +273,7 @@ fn a_delegation_is_valid_at_one_relying_party_and_nowhere_else() {
     let d = make_delegation(&principal, &delegate, AUDIENCE, spend_bounds());
 
     assert_eq!(
-        verify_delegation(&d, OTHER_AUDIENCE, NOW).unwrap_err(),
+        verify_delegation(&d, OTHER_AUDIENCE, NOW, false).unwrap_err(),
         AuthError::AudienceMismatch,
         "there is deliberately no way to express 'this delegation, everywhere'"
     );
@@ -307,7 +311,7 @@ fn substituting_the_delegate_invalidates_the_signature() {
     d.delegate_key = impostor.public_key();
 
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, NOW).unwrap_err(),
+        verify_delegation(&d, AUDIENCE, NOW, false).unwrap_err(),
         AuthError::BadSignature,
         "an unbound delegate field would let anyone write themselves in"
     );
@@ -445,12 +449,12 @@ fn a_delegation_outside_its_window_is_refused() {
     let d = make_delegation(&principal, &delegate, AUDIENCE, spend_bounds());
 
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, d.not_before - 1).unwrap_err(),
+        verify_delegation(&d, AUDIENCE, d.not_before - 1, false).unwrap_err(),
         AuthError::Expired,
         "not yet valid"
     );
     assert_eq!(
-        verify_delegation(&d, AUDIENCE, d.expires_at).unwrap_err(),
+        verify_delegation(&d, AUDIENCE, d.expires_at, false).unwrap_err(),
         AuthError::Expired,
         "expiry is exclusive"
     );
@@ -486,7 +490,7 @@ fn tampering_with_any_bound_invalidates_the_signature() {
         let mut d = make_delegation(&principal, &delegate, AUDIENCE, spend_bounds());
         mutate(&mut d);
         assert_eq!(
-            verify_delegation(&d, AUDIENCE, NOW).unwrap_err(),
+            verify_delegation(&d, AUDIENCE, NOW, false).unwrap_err(),
             AuthError::BadSignature,
             "a delegate must not be able to {label}"
         );
@@ -543,6 +547,7 @@ fn a_delegation_from_an_unrecognised_principal_is_refused() {
             b"transfer",
             Some(100),
             NOW,
+            false,
         )
         .unwrap_err(),
         AuthError::NotAuthorised
@@ -558,6 +563,7 @@ fn a_delegation_from_an_unrecognised_principal_is_refused() {
             b"transfer",
             Some(100),
             NOW,
+            false,
         )
         .unwrap_err(),
         AuthError::NotAuthorised,
@@ -575,6 +581,7 @@ fn a_delegation_from_an_unrecognised_principal_is_refused() {
         b"transfer",
         Some(100),
         NOW,
+        false,
     )
     .expect("the enrolled principal's delegation");
 }
@@ -586,7 +593,7 @@ fn a_revoked_principal_or_delegate_ends_the_delegation() {
     let d = make_delegation(&principal, &delegate, AUDIENCE, spend_bounds());
     let principals = [principal.public_key()];
 
-    let run = |revoked: &dyn Fn(&[u8]) -> bool| {
+    let run = |revoked: &dyn Fn(aethel_auth::MlDsaHalf<'_>) -> bool| {
         authorise(
             &d,
             AUDIENCE,
@@ -597,16 +604,17 @@ fn a_revoked_principal_or_delegate_ends_the_delegation() {
             b"transfer",
             Some(100),
             NOW,
+            false,
         )
     };
 
-    let _ = run(&|_: &[u8]| false).expect("nothing revoked");
+    let _ = run(&|_: aethel_auth::MlDsaHalf<'_>| false).expect("nothing revoked");
     assert_eq!(
-        run(&|k: &[u8]| k == principal.public_key()).unwrap_err(),
+        run(&|h: aethel_auth::MlDsaHalf<'_>| h.matches(&principal.public_key())).unwrap_err(),
         AuthError::Revoked
     );
     assert_eq!(
-        run(&|k: &[u8]| k == delegate.public_key()).unwrap_err(),
+        run(&|h: aethel_auth::MlDsaHalf<'_>| h.matches(&delegate.public_key())).unwrap_err(),
         AuthError::Revoked
     );
 
@@ -622,6 +630,7 @@ fn a_revoked_principal_or_delegate_ends_the_delegation() {
             b"transfer",
             Some(100),
             NOW,
+            false,
         )
         .unwrap_err(),
         AuthError::Revoked,
@@ -714,7 +723,11 @@ fn a_delegation_id_is_stable_and_tracks_every_signed_field() {
 
     let mut resigned = d.clone();
     resigned.signature[0] ^= 0x01;
-    assert_ne!(d.id(), resigned.id(), "the id covers the signature");
+    assert_eq!(
+        d.id(),
+        resigned.id(),
+        "the id does not cover the signature, which a relayer can alter"
+    );
 
     let other = make_delegation(&identity(68), &delegate, AUDIENCE, spend_bounds());
     assert_ne!(

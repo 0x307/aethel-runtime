@@ -35,8 +35,7 @@
 //! - A holder who reuses one identity across services and *then* rotates it
 //!   produces a single record that joins everything it touched.
 
-use aethel_core::signing::verify_with_purpose;
-
+use crate::algorithm::{check_key, verify_signature, Algorithm};
 use crate::delegation::Delegation;
 use crate::error::AuthError;
 use crate::proof::push_len_prefixed;
@@ -76,10 +75,16 @@ pub enum RevokedBy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revocation {
-    /// The key whose authority is ending.
+    /// The signer's algorithm. Signed: it is the first byte of
+    /// [`Revocation::signing_input`].
+    pub alg: Algorithm,
+    /// The key whose authority is ending: 1,952 or 2,017 bytes. Revoking it
+    /// ends the authority of its ML-DSA half, so the pure and the hybrid form
+    /// of one identity are both refused afterwards.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub subject_key: Vec<u8>,
-    /// The key that signed this statement. Equal to `subject_key` for
+    /// The key that signed this statement, 1,952 bytes for `ML-DSA-65` or
+    /// 2,017 for `ML-DSA-65-ES256`, to match `alg`. Equal to `subject_key` for
     /// [`RevokedBy::Holder`], the authority's key otherwise.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signer_key: Vec<u8>,
@@ -90,7 +95,8 @@ pub struct Revocation {
     pub audience: Vec<u8>,
     /// Unix seconds the statement was made.
     pub issued_at: u64,
-    /// ML-DSA-65 signature under `AUTH_REVOCATION_V1`.
+    /// Signature by `signer_key` in the algorithm `alg` names, under
+    /// `AUTH_REVOCATION_V1`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
@@ -101,8 +107,11 @@ impl Revocation {
     /// `by` is inside the signed input. Without it, a holder's
     /// self-revocation could be re-presented as an authority action, or the
     /// reverse, by whoever relays it.
+    ///
+    /// Starts with the `alg` byte.
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128 + self.audience.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.subject_key);
         push_len_prefixed(&mut out, &self.audience);
         out.push(match self.by {
@@ -122,10 +131,16 @@ impl Revocation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Succession {
-    /// The key standing down. Signs this statement.
+    /// The signer's algorithm. Signed: it is the first byte of
+    /// [`Succession::signing_input`].
+    pub alg: Algorithm,
+    /// The key standing down. Signs this statement: 1,952 bytes for
+    /// `ML-DSA-65`, 2,017 for `ML-DSA-65-ES256`, to match `alg`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub from_key: Vec<u8>,
-    /// The key taking over.
+    /// The key taking over: a pure (1,952 bytes) or a hybrid (2,017 bytes)
+    /// key. It may be the other form of the same identity, which is how a
+    /// pure key upgrades to a hybrid one.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub to_key: Vec<u8>,
     /// The relying party this applies at, and only there.
@@ -133,7 +148,8 @@ pub struct Succession {
     pub audience: Vec<u8>,
     /// Unix seconds.
     pub issued_at: u64,
-    /// ML-DSA-65 signature by `from_key`, under `AUTH_SUCCESSION_V1`.
+    /// Signature by `from_key` in the algorithm `alg` names, under
+    /// `AUTH_SUCCESSION_V1`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
@@ -145,8 +161,10 @@ impl Succession {
     /// so it is bound implicitly, but including it explicitly costs little and
     /// makes a transcript self-describing. The incoming key must be bound or
     /// anyone relaying the statement could substitute themselves as successor.
+    /// Starts with the `alg` byte.
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128 + self.audience.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.from_key);
         push_len_prefixed(&mut out, &self.to_key);
         push_len_prefixed(&mut out, &self.audience);
@@ -163,17 +181,24 @@ impl Succession {
 ///
 /// An empty `authority_keys` means this relying party recognises no authority,
 /// so every authority revocation is refused. That is the safe reading of
-/// silence, consistent with delegation: absence grants nothing.
+/// silence, consistent with delegation: absence grants nothing. Authority keys
+/// are compared by exact bytes.
+///
+/// The subject key must be 1,952 or 2,017 bytes, and the signer key the length
+/// its `alg` implies, else [`AuthError::Malformed`]. With `require_hybrid`, a
+/// revocation signed `ML-DSA-65` is refused with
+/// [`AuthError::AlgorithmNotAccepted`].
 pub fn verify_revocation(
     revocation: &Revocation,
     expected_audience: &[u8],
     authority_keys: &[Vec<u8>],
+    require_hybrid: bool,
 ) -> Result<(), AuthError> {
-    if revocation.subject_key.is_empty()
-        || revocation.signer_key.is_empty()
-        || revocation.signature.is_empty()
-        || revocation.audience.is_empty()
-    {
+    if revocation.signature.is_empty() || revocation.audience.is_empty() {
+        return Err(AuthError::Malformed);
+    }
+    check_key(&revocation.subject_key)?;
+    if revocation.signer_key.len() != revocation.alg.key_len() {
         return Err(AuthError::Malformed);
     }
 
@@ -194,34 +219,36 @@ pub fn verify_revocation(
         }
     }
 
-    let verified = verify_with_purpose(
+    verify_signature(
+        revocation.alg,
+        require_hybrid,
         &revocation.signer_key,
         AUTH_REVOCATION_V1,
         &revocation.signing_input(),
         &revocation.signature,
     )
-    .map_err(|_| AuthError::Malformed)?;
-
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
-
-    Ok(())
 }
 
 /// Check that a succession is genuine and signed by the key standing down.
 ///
 /// There is deliberately no parameter by which an operator could authorise
 /// this. If the outgoing key cannot sign, there is no succession.
+///
+/// Both keys must be 1,952 or 2,017 bytes, and the outgoing key the length its
+/// `alg` implies. A pure key and a hybrid key of one identity are different
+/// keys here, so a pure key can name its hybrid form as successor. With
+/// `require_hybrid`, a succession signed `ML-DSA-65` is refused with
+/// [`AuthError::AlgorithmNotAccepted`].
 pub fn verify_succession(
     succession: &Succession,
     expected_audience: &[u8],
+    require_hybrid: bool,
 ) -> Result<(), AuthError> {
-    if succession.from_key.is_empty()
-        || succession.to_key.is_empty()
-        || succession.signature.is_empty()
-        || succession.audience.is_empty()
-    {
+    if succession.signature.is_empty() || succession.audience.is_empty() {
+        return Err(AuthError::Malformed);
+    }
+    check_key(&succession.to_key)?;
+    if succession.from_key.len() != succession.alg.key_len() {
         return Err(AuthError::Malformed);
     }
 
@@ -235,19 +262,14 @@ pub fn verify_succession(
         return Err(AuthError::Malformed);
     }
 
-    let verified = verify_with_purpose(
+    verify_signature(
+        succession.alg,
+        require_hybrid,
         &succession.from_key,
         AUTH_SUCCESSION_V1,
         &succession.signing_input(),
         &succession.signature,
     )
-    .map_err(|_| AuthError::Malformed)?;
-
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
-
-    Ok(())
 }
 
 /// Verify a succession and return the key it retires.
@@ -257,12 +279,14 @@ pub fn verify_succession(
 /// [`crate::check_approval`] as `revoked`. Until you do, the old key still
 /// approves under the delegations it signed, and the successor cannot (they
 /// name the old key as principal), so the principal re-delegates from the new
-/// key.
+/// key. Revoking the old key refuses its ML-DSA half in either form, so a
+/// pure key that named its own hybrid form as successor is retired in both.
 pub fn retired_key(
     succession: &Succession,
     expected_audience: &[u8],
+    require_hybrid: bool,
 ) -> Result<Vec<u8>, AuthError> {
-    verify_succession(succession, expected_audience)?;
+    verify_succession(succession, expected_audience, require_hybrid)?;
     Ok(succession.from_key.clone())
 }
 
@@ -285,7 +309,11 @@ pub fn retired_key(
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationRevocation {
-    /// The key that signs this statement: the delegation's principal.
+    /// The signer's algorithm. Signed: it is the first byte of
+    /// [`DelegationRevocation::signing_input`].
+    pub alg: Algorithm,
+    /// The key that signs this statement: the delegation's principal, 1,952
+    /// bytes for `ML-DSA-65` or 2,017 for `ML-DSA-65-ES256`, to match `alg`.
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub principal_key: Vec<u8>,
     /// The relying party this applies at. A revocation is not a broadcast.
@@ -298,18 +326,19 @@ pub struct DelegationRevocation {
     /// cutoff, and a revocation holds from the moment a relying party accepts
     /// it.
     pub issued_at: u64,
-    /// ML-DSA-65 signature by `principal_key`, under
+    /// Signature by `principal_key` in the algorithm `alg` names, under
     /// [`AUTH_DELEGATION_REVOCATION_V1`].
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
 
 impl DelegationRevocation {
-    /// The exact bytes the signature covers: the audience and the delegation
-    /// id, each length-prefixed, then `issued_at`. The signer's own key is
-    /// bound by verification, as in [`Revocation`].
+    /// The exact bytes the signature covers: the `alg` byte, the audience and
+    /// the delegation id, each length-prefixed, then `issued_at`. The signer's
+    /// own key is bound by verification, as in [`Revocation`].
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.audience.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.audience);
         push_len_prefixed(&mut out, &self.delegation_id);
         out.extend_from_slice(&self.issued_at.to_be_bytes());
@@ -331,14 +360,22 @@ impl DelegationRevocation {
 /// delegation that has since expired.
 ///
 /// A delegate, an authority and an approver cannot revoke a delegation: only
-/// the principal's key passes the third check. After this returns `Ok`, put
-/// `delegation.id()` in the set passed as `revoked_delegations`.
+/// the principal's key passes the third check, and it is compared by exact
+/// bytes: the pure form of a hybrid principal is not that principal here.
+/// After this returns `Ok`, put `delegation.id()` in the set passed as
+/// `revoked_delegations`. With `require_hybrid`, a revocation signed
+/// `ML-DSA-65` is refused with [`AuthError::AlgorithmNotAccepted`]; the
+/// delegation itself is not re-verified here.
 pub fn verify_delegation_revocation(
     rev: &DelegationRevocation,
     delegation: &Delegation,
     expected_audience: &[u8],
+    require_hybrid: bool,
 ) -> Result<(), AuthError> {
-    if rev.principal_key.is_empty() || rev.audience.is_empty() || rev.signature.is_empty() {
+    if rev.audience.is_empty() || rev.signature.is_empty() {
+        return Err(AuthError::Malformed);
+    }
+    if rev.principal_key.len() != rev.alg.key_len() {
         return Err(AuthError::Malformed);
     }
 
@@ -350,17 +387,12 @@ pub fn verify_delegation_revocation(
         return Err(AuthError::NotAuthorised);
     }
 
-    let verified = verify_with_purpose(
+    verify_signature(
+        rev.alg,
+        require_hybrid,
         &rev.principal_key,
         AUTH_DELEGATION_REVOCATION_V1,
         &rev.signing_input(),
         &rev.signature,
     )
-    .map_err(|_| AuthError::Malformed)?;
-
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
-
-    Ok(())
 }

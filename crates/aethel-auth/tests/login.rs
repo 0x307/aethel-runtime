@@ -35,6 +35,7 @@ fn make_proof(
     commitment: Option<[u8; 32]>,
 ) -> LoginProof {
     let mut proof = LoginProof {
+        alg: aethel_auth::Algorithm::MlDsa65,
         public_key: identity.public_key(),
         audience: audience.to_vec(),
         nonce,
@@ -56,6 +57,7 @@ fn identity(seed: u8) -> Identity {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: MAX_AGE,

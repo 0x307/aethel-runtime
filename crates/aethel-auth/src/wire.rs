@@ -12,37 +12,50 @@
 //! ```text
 //! type_tag   u8        0x01 Delegation, 0x02 LoginProof, 0x03 Approval,
 //!                      0x04 DelegationRevocation
-//! version    u8        0x01 (Delegation: 0x02 when it names approvers)
+//! version    u8        0x03, for every type
+//! alg        u8        0x01 ML-DSA-65, 0x02 ML-DSA-65-ES256
 //! signer     u32 BE length ‖ bytes    the key the signature verifies under
 //!                                     (Delegation: principal_key;
 //!                                      LoginProof: public_key;
 //!                                      Approval: approver_key;
-//!                                      DelegationRevocation: principal_key)
-//! signed     u32 BE length ‖ bytes    exactly `signing_input()`
+//!                                      DelegationRevocation: principal_key),
+//!                                     1,952 bytes for alg 0x01, 2,017 for 0x02
+//! signed     u32 BE length ‖ bytes    exactly `signing_input()`, whose first
+//!                                     byte is the same `alg`
 //! signature  u32 BE length ‖ bytes
 //! ```
 //!
-//! Version `0x02` is a [`Delegation`] that names approvers
-//! ([`Bounds::approvers`]): its signed block is the version 1 bytes, then a
-//! `u32` BE count and each approver length-prefixed. Content alone picks the
-//! version, so the decoder refuses a header that disagrees with it: a
-//! version 1 header on a delegation with approvers (bytes left in the signed
-//! block) and a version 2 header with no approvers (not canonical) are both
-//! [`AuthError::Malformed`]. Every other type reads and writes version 1
-//! only, and any other tag or version is refused.
+//! Version `0x03` is the only version 0.5 reads or writes. `0x01` and `0x02`
+//! (0.3 and 0.4) are refused: the algorithm byte and the always-present
+//! approver list change what is signed, so those statements would not verify
+//! anyway, and refusing them at the header says why. A [`Delegation`]'s signed
+//! block always ends with the `u32` BE approver count and each approver
+//! length-prefixed ([`Bounds::approvers`]); the count may be 0, so there is
+//! one delegation layout and content no longer picks a version.
+//!
+//! The `alg` byte appears twice, in the header and as the first byte of the
+//! signed block, and the two must agree. The signed copy is what the signature
+//! covers. The header copy lets a reader choose the right verifier without
+//! parsing the block, and a decoder refuses a mismatch, so there is one
+//! encoding per value.
 //!
 //! The `signed` block is the type's own `signing_input()`, byte for byte, so
-//! the bytes a signature covers are visible inside the encoding and nothing
-//! about them changed for 0.4. `from_bytes` parses that block back into
-//! fields using the same order and widths `signing_input()` writes.
+//! the bytes a signature covers are visible inside the encoding.
+//! `from_bytes` parses that block back into fields using the same order and
+//! widths `signing_input()` writes.
 //!
 //! # Decoding is strict
 //!
 //! Every defect is [`AuthError::Malformed`]: trailing bytes after the
 //! signature or inside the signed block, an unknown tag or version, a length
 //! prefix past the end of the input, a nonce, digest or delegation id whose
-//! length is not 32, a session commitment whose length is not 0 or 32, and an
-//! optional-field flag other than 0 or 1.
+//! length is not 32, a session commitment whose length is not 0 or 32, an
+//! optional-field flag other than 0 or 1, a signer key whose length is not the
+//! one `alg` implies, a key inside the signed block (a delegate or an
+//! approver) that is not 1,952 or 2,017 bytes, and an `alg` byte in the header
+//! that differs from the signed block's. The one exception is an `alg` value
+//! other than `0x01` and `0x02`, which is
+//! [`AuthError::AlgorithmNotAccepted`].
 //!
 //! For any accepted input `b`, `to_bytes(from_bytes(b)) == b`, and for any
 //! value `x`, `from_bytes(to_bytes(x)) == x`.
@@ -60,6 +73,7 @@
 //! `check_approval`, and a delegation revocation through
 //! `verify_delegation_revocation`.
 
+use crate::algorithm::{check_key, Algorithm};
 use crate::approval::Approval;
 use crate::delegation::{Bounds, Delegation};
 use crate::error::AuthError;
@@ -74,11 +88,8 @@ pub const TAG_LOGIN_PROOF: u8 = 0x02;
 pub const TAG_APPROVAL: u8 = 0x03;
 /// Type tag of an encoded [`DelegationRevocation`].
 pub const TAG_DELEGATION_REVOCATION: u8 = 0x04;
-/// The wire version of every statement, and of a [`Delegation`] with no
-/// approvers.
-pub const WIRE_VERSION_1: u8 = 0x01;
-/// The wire version of a [`Delegation`] that names approvers.
-pub const WIRE_VERSION_2: u8 = 0x02;
+/// The wire version of every statement.
+pub const WIRE_VERSION_3: u8 = 0x03;
 
 /// A cursor over untrusted bytes. Every read is bounds-checked first.
 struct Reader<'a> {
@@ -177,41 +188,57 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The three outer fields, after the tag and version are checked.
+/// The outer fields, after the tag, version and algorithm are checked.
 struct Envelope<'a> {
-    version: u8,
+    alg: Algorithm,
     signer: &'a [u8],
+    /// The signed block with its leading `alg` byte already consumed.
     signed: &'a [u8],
     signature: &'a [u8],
 }
 
-/// Read the outer fields. `max_version` is the highest version this type
-/// has: 1 for every type but [`Delegation`], which has 2.
-fn read_envelope(bytes: &[u8], tag: u8, max_version: u8) -> Result<Envelope<'_>, AuthError> {
+/// Read the outer fields.
+fn read_envelope(bytes: &[u8], tag: u8) -> Result<Envelope<'_>, AuthError> {
     let mut r = Reader::new(bytes);
     if r.u8()? != tag {
         return Err(AuthError::Malformed);
     }
-    let version = r.u8()?;
-    if version < WIRE_VERSION_1 || version > max_version {
+    if r.u8()? != WIRE_VERSION_3 {
         return Err(AuthError::Malformed);
     }
+    let alg_byte = r.u8()?;
+    let alg = Algorithm::from_byte(alg_byte).ok_or(AuthError::AlgorithmNotAccepted)?;
     let signer = r.lp()?;
     let signed = r.lp()?;
     let signature = r.lp()?;
     r.finish()?;
+
+    // The signed copy of the algorithm is what the signature covers, and it
+    // must be the header's. The signer key must be the length it implies.
+    let (&signed_alg, signed) = signed.split_first().ok_or(AuthError::Malformed)?;
+    if signed_alg != alg_byte || signer.len() != alg.key_len() {
+        return Err(AuthError::Malformed);
+    }
     Ok(Envelope {
-        version,
+        alg,
         signer,
         signed,
         signature,
     })
 }
 
-fn write_envelope(tag: u8, version: u8, signer: &[u8], signed: &[u8], signature: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + 12 + signer.len() + signed.len() + signature.len());
+/// `signed` is a type's `signing_input()`, which starts with the `alg` byte.
+fn write_envelope(
+    tag: u8,
+    alg: Algorithm,
+    signer: &[u8],
+    signed: &[u8],
+    signature: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + 12 + signer.len() + signed.len() + signature.len());
     out.push(tag);
-    out.push(version);
+    out.push(WIRE_VERSION_3);
+    out.push(alg.byte());
     push_len_prefixed(&mut out, signer);
     push_len_prefixed(&mut out, signed);
     push_len_prefixed(&mut out, signature);
@@ -219,18 +246,13 @@ fn write_envelope(tag: u8, version: u8, signer: &[u8], signed: &[u8], signature:
 }
 
 impl Delegation {
-    /// The canonical binary encoding: tag `0x01`, version `0x01` (`0x02`
-    /// when the delegation names approvers), the principal key,
-    /// [`Delegation::signing_input`] and the signature, each length-prefixed.
-    /// See [`crate::wire`] for the layout.
+    /// The canonical binary encoding: tag `0x01`, version `0x03`, the `alg`
+    /// byte, the principal key, [`Delegation::signing_input`] and the
+    /// signature, each length-prefixed. See [`crate::wire`] for the layout.
     pub fn to_bytes(&self) -> Vec<u8> {
         write_envelope(
             TAG_DELEGATION,
-            if self.is_v2() {
-                WIRE_VERSION_2
-            } else {
-                WIRE_VERSION_1
-            },
+            self.alg,
             &self.principal_key,
             &self.signing_input(),
             &self.signature,
@@ -244,13 +266,14 @@ impl Delegation {
     /// Pass the result to [`crate::authorise`] or
     /// [`crate::VerifiedDelegation::verify`] before relying on it;
     /// [`crate::verify_delegation`] alone skips the principal set and both
-    /// revoked sets. The approver limits
-    /// ([`Bounds::approvers`]) are `verify_delegation`'s to check, not this
-    /// function's; only the structure and the version/content match are.
+    /// revoked sets. Of the approver limits ([`Bounds::approvers`]), only the
+    /// key lengths are checked here; the count, duplicates and self-naming are
+    /// `verify_delegation`'s.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
-        let env = read_envelope(bytes, TAG_DELEGATION, WIRE_VERSION_2)?;
+        let env = read_envelope(bytes, TAG_DELEGATION)?;
         let mut s = Reader::new(env.signed);
         let delegate_key = s.lp()?.to_vec();
+        check_key(&delegate_key)?;
         let audience = s.lp()?.to_vec();
         let not_before = s.u64()?;
         let expires_at = s.u64()?;
@@ -272,28 +295,22 @@ impl Delegation {
         let approval_required_above = s.opt_u128()?;
         let window_secs = s.opt_u64()?;
 
-        // Version 2 continues with the approvers; version 1 ends here, so
-        // approvers under a version 1 header are bytes left in the block.
+        // The approvers always follow, count first, and the count may be 0.
         // The same size argument as the actions bounds the allocation.
-        let mut approvers = Vec::new();
-        if env.version == WIRE_VERSION_2 {
-            let count = s.u32()? as usize;
-            if count > s.rest.len() / 4 {
-                return Err(AuthError::Malformed);
-            }
-            approvers.reserve(count);
-            for _ in 0..count {
-                approvers.push(s.lp()?.to_vec());
-            }
-            // Content picks the version: version 2 with no approvers would be
-            // a second encoding of a version 1 delegation.
-            if approvers.is_empty() {
-                return Err(AuthError::Malformed);
-            }
+        let count = s.u32()? as usize;
+        if count > s.rest.len() / 4 {
+            return Err(AuthError::Malformed);
+        }
+        let mut approvers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let approver = s.lp()?;
+            check_key(approver)?;
+            approvers.push(approver.to_vec());
         }
         s.finish()?;
 
         Ok(Delegation {
+            alg: env.alg,
             principal_key: env.signer.to_vec(),
             delegate_key,
             audience,
@@ -313,13 +330,13 @@ impl Delegation {
 }
 
 impl LoginProof {
-    /// The canonical binary encoding: tag `0x02`, version `0x01`, the public
-    /// key, [`LoginProof::signing_input`] and the signature, each
-    /// length-prefixed. See [`crate::wire`] for the layout.
+    /// The canonical binary encoding: tag `0x02`, version `0x03`, the `alg`
+    /// byte, the public key, [`LoginProof::signing_input`] and the signature,
+    /// each length-prefixed. See [`crate::wire`] for the layout.
     pub fn to_bytes(&self) -> Vec<u8> {
         write_envelope(
             TAG_LOGIN_PROOF,
-            WIRE_VERSION_1,
+            self.alg,
             &self.public_key,
             &self.signing_input(),
             &self.signature,
@@ -335,7 +352,7 @@ impl LoginProof {
     /// never the signature.** Pass the result to [`crate::verify_login`] or
     /// [`crate::verify_login_for_request`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
-        let env = read_envelope(bytes, TAG_LOGIN_PROOF, WIRE_VERSION_1)?;
+        let env = read_envelope(bytes, TAG_LOGIN_PROOF)?;
         let mut s = Reader::new(env.signed);
         let audience = s.lp()?.to_vec();
         let issued_at = s.u64()?;
@@ -357,6 +374,7 @@ impl LoginProof {
         s.finish()?;
 
         Ok(LoginProof {
+            alg: env.alg,
             public_key: env.signer.to_vec(),
             audience,
             nonce,
@@ -370,13 +388,13 @@ impl LoginProof {
 }
 
 impl Approval {
-    /// The canonical binary encoding: tag `0x03`, version `0x01`, the
-    /// approver key, [`Approval::signing_input`] and the signature, each
-    /// length-prefixed. See [`crate::wire`] for the layout.
+    /// The canonical binary encoding: tag `0x03`, version `0x03`, the `alg`
+    /// byte, the approver key, [`Approval::signing_input`] and the signature,
+    /// each length-prefixed. See [`crate::wire`] for the layout.
     pub fn to_bytes(&self) -> Vec<u8> {
         write_envelope(
             TAG_APPROVAL,
-            WIRE_VERSION_1,
+            self.alg,
             &self.approver_key,
             &self.signing_input(),
             &self.signature,
@@ -389,7 +407,7 @@ impl Approval {
     /// for the list. **This checks structure only, never the signature.**
     /// Pass the result to [`crate::check_approval`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
-        let env = read_envelope(bytes, TAG_APPROVAL, WIRE_VERSION_1)?;
+        let env = read_envelope(bytes, TAG_APPROVAL)?;
         let mut s = Reader::new(env.signed);
         let audience = s.lp()?.to_vec();
         let issued_at = s.u64()?;
@@ -402,6 +420,7 @@ impl Approval {
         s.finish()?;
 
         Ok(Approval {
+            alg: env.alg,
             approver_key: env.signer.to_vec(),
             audience,
             delegation_id,
@@ -417,13 +436,14 @@ impl Approval {
 }
 
 impl DelegationRevocation {
-    /// The canonical binary encoding: tag `0x04`, version `0x01`, the
-    /// principal key, [`DelegationRevocation::signing_input`] and the
-    /// signature, each length-prefixed. See [`crate::wire`] for the layout.
+    /// The canonical binary encoding: tag `0x04`, version `0x03`, the `alg`
+    /// byte, the principal key, [`DelegationRevocation::signing_input`] and
+    /// the signature, each length-prefixed. See [`crate::wire`] for the
+    /// layout.
     pub fn to_bytes(&self) -> Vec<u8> {
         write_envelope(
             TAG_DELEGATION_REVOCATION,
-            WIRE_VERSION_1,
+            self.alg,
             &self.principal_key,
             &self.signing_input(),
             &self.signature,
@@ -436,7 +456,7 @@ impl DelegationRevocation {
     /// for the list. **This checks structure only, never the signature.**
     /// Pass the result to [`crate::verify_delegation_revocation`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
-        let env = read_envelope(bytes, TAG_DELEGATION_REVOCATION, WIRE_VERSION_1)?;
+        let env = read_envelope(bytes, TAG_DELEGATION_REVOCATION)?;
         let mut s = Reader::new(env.signed);
         let audience = s.lp()?.to_vec();
         let delegation_id = s.lp32()?;
@@ -444,6 +464,7 @@ impl DelegationRevocation {
         s.finish()?;
 
         Ok(DelegationRevocation {
+            alg: env.alg,
             principal_key: env.signer.to_vec(),
             audience,
             delegation_id,

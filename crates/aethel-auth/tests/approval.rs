@@ -33,6 +33,7 @@ fn identity(seed: u8) -> Identity {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: 300,
@@ -51,11 +52,24 @@ fn bounds() -> Bounds {
 }
 
 fn grant(principal: &Identity, agent: &Identity) -> Delegation {
-    Holder::new(principal, AUDIENCE).delegate_to(agent.public_key(), bounds(), NOW - 10, NOW + 3600)
+    Holder::new(principal, AUDIENCE).delegate_to(
+        agent.public_key(),
+        bounds(),
+        NOW - 10,
+        NOW + 3600,
+    )
 }
 
 fn approve(signer: &Identity, d: &Delegation, amount: u128, nonce: u8) -> Approval {
-    Holder::new(signer, AUDIENCE).approve(d, &REQUEST, b"pay", amount, [nonce; 32], NOW - 1, 60)
+    Holder::new(signer, AUDIENCE).approve(
+        d,
+        &REQUEST,
+        b"pay",
+        amount,
+        [nonce; 32],
+        NOW - 1,
+        60,
+    )
 }
 
 /// `check_approval` at a relying party that recognises `principal` and has
@@ -376,8 +390,8 @@ fn after_a_succession_the_old_key_no_longer_approves() {
     check(&d, &before, &old, NONE_REVOKED, &nonces).expect("before the succession");
 
     let s = Holder::new(&old, AUDIENCE).name_successor(new.public_key(), NOW - 1);
-    verify_succession(&s, AUDIENCE).expect("genuine");
-    let revoked = vec![retired_key(&s, AUDIENCE).expect("retires the old key")];
+    verify_succession(&s, AUDIENCE, false).expect("genuine");
+    let revoked = vec![retired_key(&s, AUDIENCE, false).expect("retires the old key")];
     assert_eq!(revoked[0], old.public_key());
 
     let after = approve(&old, &d, 500, 21);
@@ -395,7 +409,8 @@ fn after_a_succession_the_old_key_no_longer_approves() {
             &agent.public_key(),
             b"pay",
             Some(500),
-            NOW
+            NOW,
+            false
         ),
         Err(AuthError::Revoked),
         "and the old key's delegations end with it"
@@ -441,14 +456,17 @@ fn another_keys_login_does_not_burn_the_approval_nonce() {
 fn retention_does_not_depend_on_the_callers_max_age_or_a_lagging_clock() {
     let (owner, agent) = (identity(25), identity(26));
     let d = grant(&owner, &agent);
-    let a = Holder::new(&owner, AUDIENCE).approve(&d, &REQUEST, b"pay", 500, [25; 32], NOW, 3_600);
+    let a = Holder::new(&owner, AUDIENCE)
+        .approve(&d, &REQUEST, b"pay", 500, [25; 32], NOW, 3_600);
     let nonces = InMemoryNonceStore::new();
 
     let strict = VerifyParams {
+        require_hybrid: false,
         max_age_secs: 10,
         ..params()
     };
     let strict = VerifyParams {
+        require_hybrid: false,
         now: NOW + 5,
         ..strict
     };
@@ -457,6 +475,7 @@ fn retention_does_not_depend_on_the_callers_max_age_or_a_lagging_clock() {
     // The store's clock has moved on past the strict instance's window.
     nonces.evict_expired(NOW + 120);
     let lenient_and_lagging = VerifyParams {
+        require_hybrid: false,
         now: NOW + 100,
         max_age_secs: 3_600,
         ..params()

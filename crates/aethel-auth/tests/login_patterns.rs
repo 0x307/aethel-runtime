@@ -33,6 +33,7 @@ fn identity(seed: u8) -> Identity {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: MAX_AGE,

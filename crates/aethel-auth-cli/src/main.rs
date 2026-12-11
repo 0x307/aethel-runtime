@@ -426,7 +426,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             let (file, id) = open_identity(&identity, &passphrase_file)?;
             match subject {
-                None => emit(&Holder::new(&id, file.audience_bytes()).revoke_self(now())),
+                None => {
+                    emit(&Holder::new(&id, file.audience_bytes()).revoke_self(now()))
+                }
                 Some(hex_key) => {
                     let subject = decode_key(&hex_key, "subject public key")?;
                     emit(&revoke_as_authority(

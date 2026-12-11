@@ -34,6 +34,7 @@ fn make_delegation(
     bounds: Bounds,
 ) -> Delegation {
     let mut d = Delegation {
+        alg: aethel_auth::Algorithm::MlDsa65,
         principal_key: principal.public_key(),
         delegate_key: delegate.public_key(),
         audience: audience.to_vec(),
@@ -66,6 +67,7 @@ fn fixture() -> Fixture {
         NO_KEYS,
         NO_IDS,
         NOW,
+        false,
     )
     .expect("verifies");
     Fixture {
@@ -186,7 +188,12 @@ fn recheck_works_with_closures_as_the_revoked_sets() {
     let by_id = move |i: &[u8; 32]| *i == id;
     assert_eq!(
         f.handle
-            .recheck(AUDIENCE, &|_: &[u8]| false, &by_id, NOW)
+            .recheck(
+                AUDIENCE,
+                &|_: aethel_auth::MlDsaHalf<'_>| false,
+                &by_id,
+                NOW
+            )
             .unwrap_err(),
         AuthError::Revoked
     );
@@ -199,26 +206,35 @@ fn verify_refuses_what_the_free_function_refuses() {
     let d = make_delegation(&principal, &delegate, AUDIENCE, spend_bounds());
     let principals = [principal.public_key()];
 
-    VerifiedDelegation::verify(&d, AUDIENCE, &principals, NO_KEYS, NO_IDS, NOW).expect("control");
+    VerifiedDelegation::verify(&d, AUDIENCE, &principals, NO_KEYS, NO_IDS, NOW, false)
+        .expect("control");
 
     assert_eq!(
-        VerifiedDelegation::verify(&d, AUDIENCE, &[], NO_KEYS, NO_IDS, NOW).unwrap_err(),
+        VerifiedDelegation::verify(&d, AUDIENCE, &[], NO_KEYS, NO_IDS, NOW, false).unwrap_err(),
         AuthError::NotAuthorised
     );
     assert_eq!(
-        VerifiedDelegation::verify(&d, OTHER_AUDIENCE, &principals, NO_KEYS, NO_IDS, NOW)
+        VerifiedDelegation::verify(&d, OTHER_AUDIENCE, &principals, NO_KEYS, NO_IDS, NOW, false)
             .unwrap_err(),
         AuthError::AudienceMismatch
     );
     assert_eq!(
-        VerifiedDelegation::verify(&d, AUDIENCE, &principals, NO_KEYS, NO_IDS, d.expires_at)
-            .unwrap_err(),
+        VerifiedDelegation::verify(
+            &d,
+            AUDIENCE,
+            &principals,
+            NO_KEYS,
+            NO_IDS,
+            d.expires_at,
+            false
+        )
+        .unwrap_err(),
         AuthError::Expired
     );
     let mut forged = d.clone();
     forged.bounds.max_per_invocation = Some(u128::MAX);
     assert_eq!(
-        VerifiedDelegation::verify(&forged, AUDIENCE, &principals, NO_KEYS, NO_IDS, NOW)
+        VerifiedDelegation::verify(&forged, AUDIENCE, &principals, NO_KEYS, NO_IDS, NOW, false)
             .unwrap_err(),
         AuthError::BadSignature
     );
@@ -249,7 +265,7 @@ fn reference_authorise(
     {
         return Err(AuthError::Revoked);
     }
-    verify_delegation(delegation, expected_audience, now)?;
+    verify_delegation(delegation, expected_audience, now, false)?;
     if delegation.delegate_key != delegate_key {
         return Err(AuthError::NotDelegated);
     }
@@ -384,6 +400,7 @@ fn the_handle_authorise_equals_the_free_authorise() {
                                             action,
                                             amount,
                                             now,
+                                            false,
                                         );
                                         let via_handle = VerifiedDelegation::verify(
                                             del,
@@ -392,6 +409,7 @@ fn the_handle_authorise_equals_the_free_authorise() {
                                             &keys[..],
                                             &ids[..],
                                             now,
+                                            false,
                                         )
                                         .and_then(|h| {
                                             h.authorise(

@@ -33,6 +33,7 @@ fn identity(seed: u8) -> Identity {
 
 fn params() -> VerifyParams<'static> {
     VerifyParams {
+        require_hybrid: false,
         expected_audience: AUDIENCE,
         now: NOW,
         max_age_secs: MAX_AGE,
@@ -41,6 +42,7 @@ fn params() -> VerifyParams<'static> {
 
 fn login(id: &Identity, digest: Option<[u8; 32]>, nonce: u8) -> LoginProof {
     let mut p = LoginProof {
+        alg: aethel_auth::Algorithm::MlDsa65,
         public_key: id.public_key(),
         audience: AUDIENCE.to_vec(),
         nonce: [nonce; 32],
@@ -58,6 +60,7 @@ fn login(id: &Identity, digest: Option<[u8; 32]>, nonce: u8) -> LoginProof {
 
 fn step_up(id: &Identity, nonce: u8) -> StepUpProof {
     let mut p = StepUpProof {
+        alg: aethel_auth::Algorithm::MlDsa65,
         public_key: id.public_key(),
         audience: AUDIENCE.to_vec(),
         nonce: [nonce; 32],

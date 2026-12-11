@@ -41,9 +41,26 @@
 //!
 //! The default build verifies and holds no secret. Its runtime dependencies
 //! are `aethel-core`, `sha3`, `subtle` and, by default, `serde`: no WASM
-//! runtime, no wallet, no ECDSA. Producing
-//! statements is the holder's side and lives behind the `holder` feature,
-//! because a server should not link that machinery by accident.
+//! runtime, no wallet, no ECDSA.
+//! Producing statements is the holder's side and lives behind the `holder`
+//! feature, because a server should not link that machinery by accident.
+//!
+//! # Two algorithms, hybrid on request
+//!
+//! Every statement names its signature algorithm ([`Algorithm`]) and signs
+//! the name: pure `ML-DSA-65`, or `ML-DSA-65-ES256`, the hybrid of the
+//! identity's ML-DSA-65 key and a P-256 key. Nothing else is ever accepted.
+//! Hybrid is the `hybrid` feature, off by default; without it a hybrid
+//! statement is refused. With it, a verifier that wants only hybrid sets
+//! `require_hybrid`. See the README's "Hybrid keys" and [`Algorithm`].
+//!
+//! # Audiences
+//!
+//! A delegation's audience is compared byte for byte, with no normalising and
+//! no prefix matching. The `audience` feature (off by default, one optional
+//! dependency) adds [`audience`], the one canonical spelling to make where an
+//! audience is created: `canonicalize` fixes what is safe to fix and refuses
+//! the rest, with a typed error for each reason. See the README's "Audiences".
 //!
 //! # Two constraints this crate is built under
 //!
@@ -86,7 +103,10 @@ compile_error!(
      A no_std build waits on aethel-core building without a cdylib."
 );
 
+pub mod algorithm;
 pub mod approval;
+#[cfg(feature = "audience")]
+pub mod audience;
 #[cfg(feature = "serde")]
 mod b64;
 pub mod delegation;
@@ -99,6 +119,9 @@ pub mod proof;
 pub mod statements;
 pub mod wire;
 
+pub use algorithm::{
+    ml_dsa_half, Algorithm, MlDsaHalf, ES256_COMPOSITE_KEY_LEN, ML_DSA_65_KEY_LEN,
+};
 pub use approval::{check_approval, Approval};
 pub use delegation::{
     authorise, authorise_privileged, verify_delegation, Bounds, Delegation, RemainingObligations,
@@ -107,6 +130,8 @@ pub use delegation::{
 pub use error::{AuthError, StoreError};
 #[cfg(feature = "holder")]
 pub use holder::{revoke_as_authority, Holder};
+#[cfg(all(feature = "holder", feature = "hybrid"))]
+pub use holder::revoke_as_authority_hybrid;
 pub use nonce::{FileJournalNonceStore, InMemoryNonceStore, NonceStore};
 pub use proof::{
     compute_request_digest, key_fingerprint, verify_login, verify_login_for_request,
@@ -156,9 +181,11 @@ pub mod purposes {
     /// these, or the reverse.
     pub const AUTH_DELEGATION_REVOCATION_V1: &[u8] = b"aethel-auth/delegation-revocation/v1";
 
-    /// A version 2 [`crate::Delegation`]: one that names approvers
-    /// ([`crate::Bounds::approvers`]). Distinct from [`AUTH_DELEGATION_V1`],
-    /// so neither version's signature can be read as the other's.
+    /// A 0.4 delegation that named approvers. **Retired in 0.5:** nothing is
+    /// signed or verified under it any more, because a delegation now always
+    /// carries its approver list and is signed under [`AUTH_DELEGATION_V1`].
+    /// Kept so the constant, and the 0.4 signatures made under it, can still
+    /// be named, as the must-refuse fixtures do.
     pub const AUTH_DELEGATION_V2: &[u8] = b"aethel-auth/delegation/v2";
 }
 
@@ -191,11 +218,14 @@ mod tests {
     /// something to hand-roll next to a MAC. What the list forbids is anything
     /// that would make a verifier carry holder-side or wallet machinery.
     /// Crates a default (verifier) build must never depend on.
+    ///
+    /// P-256 is not here: it is an optional dependency, behind `hybrid`. The
+    /// secp256k1 family stays out, because it is the wallet's curve.
     const FORBIDDEN_IN_DEFAULT_BUILD: [&str; 7] = [
         "wasmtime",     // a verifier must not need a WASM engine
         "wasm-bindgen", // browser glue belongs on the holder side
         "tfhe",         // the vault's confidential ledger, not ours
-        "k256",         // no ECDSA in this repository's own signatures
+        "k256",         // no secp256k1: that is the wallet's curve
         "secp256k1",
         "alloy",
         "ethers",
@@ -247,9 +277,8 @@ mod tests {
             assert!(
                 !deps.contains(forbidden),
                 "`{forbidden}` appears in the runtime dependencies. The default build is \
-                 verification only: no WASM runtime, wallet or classical asymmetric \
-                 crypto. A holder-side or wallet dependency belongs behind an opt-in \
-                 feature, if anywhere."
+                 verification only: no secp256k1, no wallet, no WASM runtime. A holder-side \
+                 or wallet dependency belongs behind an opt-in feature, if anywhere."
             );
         }
     }

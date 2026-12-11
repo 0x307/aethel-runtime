@@ -25,10 +25,12 @@
 //! a validity window. [`check_approval`] refuses it if any of those differs
 //! from what the relying party is about to do.
 
-use aethel_core::signing::verify_with_purpose;
 use subtle::ConstantTimeEq;
 
-use crate::delegation::{verify_delegation, Delegation, RevokedDelegations, RevokedKeys};
+use crate::algorithm::{verify_signature, Algorithm};
+use crate::delegation::{
+    key_is_revoked, verify_delegation, Delegation, RevokedDelegations, RevokedKeys,
+};
 use crate::error::AuthError;
 use crate::nonce::NonceStore;
 use crate::proof::{check_envelope, claim_nonce, push_len_prefixed, VerifyParams};
@@ -38,9 +40,13 @@ use crate::purposes::AUTH_APPROVAL_V1;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
-    /// ML-DSA-65 public key of the approver: the delegation's principal, or
-    /// one of its [`crate::Bounds::approvers`]. Named `principal_key` in 0.3,
-    /// and 0.3 JSON still decodes.
+    /// The approver's signature algorithm. Signed: it is the first byte of
+    /// [`Approval::signing_input`].
+    pub alg: Algorithm,
+    /// Public key of the approver, 1,952 bytes for `ML-DSA-65` or 2,017 for
+    /// `ML-DSA-65-ES256`, to match `alg`: the delegation's principal, or one
+    /// of its [`crate::Bounds::approvers`], by exact bytes. Named
+    /// `principal_key` in 0.3, and that name still decodes.
     #[cfg_attr(
         feature = "serde",
         serde(with = "crate::b64::bytes", alias = "principal_key")
@@ -69,8 +75,8 @@ pub struct Approval {
     pub issued_at: u64,
     /// Unix seconds, per the approver's clock.
     pub expires_at: u64,
-    /// ML-DSA-65 signature over [`Approval::signing_input`], under
-    /// [`AUTH_APPROVAL_V1`].
+    /// Signature over [`Approval::signing_input`] in the algorithm `alg`
+    /// names, under [`AUTH_APPROVAL_V1`].
     #[cfg_attr(feature = "serde", serde(with = "crate::b64::bytes"))]
     pub signature: Vec<u8>,
 }
@@ -78,11 +84,12 @@ pub struct Approval {
 impl Approval {
     /// The exact bytes the signature covers.
     ///
-    /// Every field but the signer's key (bound by verification) and the
-    /// signature, fixed-width or length-prefixed in a fixed order, so no two
-    /// approvals share signed bytes.
+    /// The `alg` byte first, then every field but the signer's key (bound by
+    /// verification) and the signature, fixed-width or length-prefixed in a
+    /// fixed order, so no two approvals share signed bytes.
     pub fn signing_input(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(192 + self.audience.len() + self.action.len());
+        out.push(self.alg.byte());
         push_len_prefixed(&mut out, &self.audience);
         out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.expires_at.to_be_bytes());
@@ -106,13 +113,17 @@ impl Approval {
 /// `authorise` passed earlier.
 ///
 /// Then the approval: signed by the delegation's principal, or by one of its
-/// named [`crate::Bounds::approvers`] (any other signer is
-/// [`AuthError::NotAuthorised`], and a signer in `revoked` is
-/// [`AuthError::Revoked`]), under
+/// named [`crate::Bounds::approvers`] by exact key bytes (any other signer is
+/// [`AuthError::NotAuthorised`], and a signer whose ML-DSA half is in
+/// `revoked` is [`AuthError::Revoked`]), under
 /// [`AUTH_APPROVAL_V1`], at this audience, inside its window, naming this
 /// delegation, `request_digest`, `action` and `amount` exactly, with an unspent
 /// nonce. The relying party computes all three request values from the request
 /// it received, never from the client.
+///
+/// `params.require_hybrid` applies to the delegation and to the approval: with
+/// it, either one signed `ML-DSA-65` is refused with
+/// [`AuthError::AlgorithmNotAccepted`].
 #[allow(clippy::too_many_arguments)]
 pub async fn check_approval<
     R: RevokedKeys + ?Sized,
@@ -133,13 +144,18 @@ pub async fn check_approval<
     if !principals.contains(&delegation.principal_key) {
         return Err(AuthError::NotAuthorised);
     }
-    if revoked.is_revoked(&delegation.principal_key)
-        || revoked.is_revoked(&delegation.delegate_key)
+    if key_is_revoked(revoked, &delegation.principal_key)
+        || key_is_revoked(revoked, &delegation.delegate_key)
         || revoked_delegations.is_revoked_delegation(&delegation.id())
     {
         return Err(AuthError::Revoked);
     }
-    verify_delegation(delegation, params.expected_audience, params.now)?;
+    verify_delegation(
+        delegation,
+        params.expected_audience,
+        params.now,
+        params.require_hybrid,
+    )?;
 
     if approval.approver_key.is_empty() || approval.signature.is_empty() {
         return Err(AuthError::Malformed);
@@ -153,7 +169,7 @@ pub async fn check_approval<
     }
     // The principal's keys were checked above. A named approver is checked
     // here, so a revoked approver's approval is refused like any revoked key.
-    if revoked.is_revoked(&approval.approver_key) {
+    if key_is_revoked(revoked, &approval.approver_key) {
         return Err(AuthError::Revoked);
     }
     check_envelope(
@@ -170,16 +186,14 @@ pub async fn check_approval<
         return Err(AuthError::ActionMismatch);
     }
 
-    let verified = verify_with_purpose(
+    verify_signature(
+        approval.alg,
+        params.require_hybrid,
         &approval.approver_key,
         AUTH_APPROVAL_V1,
         &approval.signing_input(),
         &approval.signature,
-    )
-    .map_err(|_| AuthError::Malformed)?;
-    if !verified {
-        return Err(AuthError::BadSignature);
-    }
+    )?;
 
     claim_nonce(
         nonces,

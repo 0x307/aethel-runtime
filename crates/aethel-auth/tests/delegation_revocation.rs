@@ -66,6 +66,7 @@ fn hand_signed(
     purpose: &[u8],
 ) -> DelegationRevocation {
     let mut rev = DelegationRevocation {
+        alg: aethel_auth::Algorithm::MlDsa65,
         principal_key,
         audience: audience.to_vec(),
         delegation_id,
@@ -94,6 +95,7 @@ fn authorise_with(
         b"pay",
         Some(50),
         NOW,
+        false,
     )
     .map(|_| ())
 }
@@ -117,6 +119,7 @@ fn approval_check(
         d,
         &approval,
         VerifyParams {
+            require_hybrid: false,
             expected_audience: AUDIENCE,
             now: NOW,
             max_age_secs: 300,
@@ -140,7 +143,10 @@ fn a_principals_revocation_verifies_and_then_authorise_refuses_the_delegation() 
 
     let rev = Holder::new(&principal, AUDIENCE).revoke_delegation(&d, NOW);
     assert_eq!(rev.delegation_id, d.id());
-    assert_eq!(verify_delegation_revocation(&rev, &d, AUDIENCE), Ok(()));
+    assert_eq!(
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
+        Ok(())
+    );
 
     // Control: with nothing revoked, the same call passes.
     assert_eq!(
@@ -177,6 +183,7 @@ fn revoking_one_delegation_leaves_the_principals_others_standing() {
         b"refund",
         Some(50),
         NOW,
+        false,
     );
     assert!(still.is_ok(), "{still:?}");
 }
@@ -197,6 +204,7 @@ fn authorise_accepts_a_closure_as_the_revoked_set() {
             b"pay",
             Some(50),
             NOW,
+            false,
         )
         .map(|_| ())
     };
@@ -251,7 +259,10 @@ fn control_a_well_formed_revocation_passes_in_the_hand_signed_form() {
         d.id(),
         AUTH_DELEGATION_REVOCATION_V1,
     );
-    assert_eq!(verify_delegation_revocation(&rev, &d, AUDIENCE), Ok(()));
+    assert_eq!(
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
+        Ok(())
+    );
 }
 
 #[test]
@@ -268,7 +279,7 @@ fn a_revocation_signed_by_the_delegate_is_refused() {
         AUTH_DELEGATION_REVOCATION_V1,
     );
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, AUDIENCE),
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
         Err(AuthError::NotAuthorised)
     );
 }
@@ -285,7 +296,7 @@ fn a_revocation_signed_by_an_authority_is_refused() {
         AUTH_DELEGATION_REVOCATION_V1,
     );
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, AUDIENCE),
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
         Err(AuthError::NotAuthorised)
     );
 }
@@ -304,9 +315,12 @@ fn a_revocation_naming_a_different_delegation_is_refused() {
         other.id(),
         AUTH_DELEGATION_REVOCATION_V1,
     );
-    assert_eq!(verify_delegation_revocation(&rev, &other, AUDIENCE), Ok(()));
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, AUDIENCE),
+        verify_delegation_revocation(&rev, &other, AUDIENCE, false),
+        Ok(())
+    );
+    assert_eq!(
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
         Err(AuthError::NotAuthorised)
     );
 }
@@ -325,7 +339,7 @@ fn a_revocation_for_another_audience_is_refused() {
         AUTH_DELEGATION_REVOCATION_V1,
     );
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, AUDIENCE),
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
         Err(AuthError::AudienceMismatch)
     );
 }
@@ -345,7 +359,7 @@ fn a_revocation_must_also_match_the_delegations_audience() {
         AUTH_DELEGATION_REVOCATION_V1,
     );
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, OTHER_AUDIENCE),
+        verify_delegation_revocation(&rev, &d, OTHER_AUDIENCE, false),
         Err(AuthError::AudienceMismatch)
     );
 }
@@ -362,7 +376,7 @@ fn a_signature_under_the_key_revocation_purpose_is_refused() {
         AUTH_REVOCATION_V1,
     );
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, AUDIENCE),
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
         Err(AuthError::BadSignature)
     );
 }
@@ -372,7 +386,10 @@ fn an_empty_field_is_malformed() {
     let (principal, delegate) = (identity(1), identity(2));
     let d = grant(&principal, &delegate, b"pay");
     let good = Holder::new(&principal, AUDIENCE).revoke_delegation(&d, NOW);
-    assert_eq!(verify_delegation_revocation(&good, &d, AUDIENCE), Ok(()));
+    assert_eq!(
+        verify_delegation_revocation(&good, &d, AUDIENCE, false),
+        Ok(())
+    );
 
     let mut no_key = good.clone();
     no_key.principal_key.clear();
@@ -386,7 +403,7 @@ fn an_empty_field_is_malformed() {
         ("signature", no_signature),
     ] {
         assert_eq!(
-            verify_delegation_revocation(&bad, &d, AUDIENCE),
+            verify_delegation_revocation(&bad, &d, AUDIENCE, false),
             Err(AuthError::Malformed),
             "{name}"
         );
@@ -398,10 +415,13 @@ fn a_tampered_issued_at_breaks_the_signature() {
     let (principal, delegate) = (identity(1), identity(2));
     let d = grant(&principal, &delegate, b"pay");
     let mut rev = Holder::new(&principal, AUDIENCE).revoke_delegation(&d, NOW);
-    assert_eq!(verify_delegation_revocation(&rev, &d, AUDIENCE), Ok(()));
+    assert_eq!(
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
+        Ok(())
+    );
     rev.issued_at += 1;
     assert_eq!(
-        verify_delegation_revocation(&rev, &d, AUDIENCE),
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
         Err(AuthError::BadSignature)
     );
 }
@@ -419,7 +439,10 @@ fn an_expired_delegation_can_still_be_revoked() {
         NOW - 3600,
     );
     let rev = Holder::new(&principal, AUDIENCE).revoke_delegation(&d, NOW);
-    assert_eq!(verify_delegation_revocation(&rev, &d, AUDIENCE), Ok(()));
+    assert_eq!(
+        verify_delegation_revocation(&rev, &d, AUDIENCE, false),
+        Ok(())
+    );
 }
 
 // ---- AC6: the two revocation statements cannot stand in for each other --------
@@ -433,6 +456,7 @@ fn a_delegation_revocations_signature_is_not_a_key_revocation() {
     // The delegation revocation's signature, put on a key revocation of the
     // same principal at the same audience.
     let as_key_revocation = Revocation {
+        alg: aethel_auth::Algorithm::MlDsa65,
         subject_key: principal.public_key(),
         signer_key: principal.public_key(),
         by: RevokedBy::Holder,
@@ -441,7 +465,7 @@ fn a_delegation_revocations_signature_is_not_a_key_revocation() {
         signature: dr.signature.clone(),
     };
     assert_eq!(
-        verify_revocation(&as_key_revocation, AUDIENCE, &[]),
+        verify_revocation(&as_key_revocation, AUDIENCE, &[], false),
         Err(AuthError::BadSignature)
     );
 }
@@ -453,13 +477,13 @@ fn a_delegation_revocations_signature_is_not_a_key_revocation() {
 fn a_key_revocation_signed_under_the_new_purpose_is_refused() {
     let principal = identity(1);
     let mut key_rev = Holder::new(&principal, AUDIENCE).revoke_self(NOW);
-    assert_eq!(verify_revocation(&key_rev, AUDIENCE, &[]), Ok(()));
+    assert_eq!(verify_revocation(&key_rev, AUDIENCE, &[], false), Ok(()));
 
     key_rev.signature = principal
         .sign_with_purpose(AUTH_DELEGATION_REVOCATION_V1, &key_rev.signing_input())
         .unwrap();
     assert_eq!(
-        verify_revocation(&key_rev, AUDIENCE, &[]),
+        verify_revocation(&key_rev, AUDIENCE, &[], false),
         Err(AuthError::BadSignature)
     );
 }
@@ -496,5 +520,8 @@ fn serde_round_trips_the_statement() {
     let json = serde_json::to_string(&rev).unwrap();
     let back: DelegationRevocation = serde_json::from_str(&json).unwrap();
     assert_eq!(back, rev);
-    assert_eq!(verify_delegation_revocation(&back, &d, AUDIENCE), Ok(()));
+    assert_eq!(
+        verify_delegation_revocation(&back, &d, AUDIENCE, false),
+        Ok(())
+    );
 }
