@@ -16,6 +16,11 @@ jobs:
     steps:
       - name: Checkout (fresh clone, no cache)
         uses: actions/checkout@v4
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
 
       - name: Install Rust toolchain (fresh, no cache)
         uses: dtolnay/rust-toolchain@stable
@@ -50,6 +55,11 @@ jobs:
     steps:
       - name: Checkout (fresh clone, no cache)
         uses: actions/checkout@v4
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
 
       - name: Install Rust toolchain (fresh, no cache, wasm32 target)
         uses: dtolnay/rust-toolchain@stable
@@ -107,6 +117,11 @@ jobs:
     steps:
       - name: Checkout (fresh clone, no cache)
         uses: actions/checkout@v4
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
 
       - name: Install Rust toolchain (fresh, no cache)
         uses: dtolnay/rust-toolchain@stable
@@ -141,6 +156,11 @@ jobs:
     steps:
       - name: Checkout (fresh clone, no cache)
         uses: actions/checkout@v4
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
 
       - name: Install Rust toolchain (fresh, no cache)
         uses: dtolnay/rust-toolchain@stable
@@ -200,6 +220,11 @@ jobs:
     steps:
       - name: Checkout (fresh clone, no cache)
         uses: actions/checkout@v4
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
 
       - name: Install Rust 1.87
         uses: dtolnay/rust-toolchain@1.87
