@@ -73,8 +73,237 @@
 use aethel_core::signing::verify_with_purpose;
 
 use crate::error::AuthError;
-use crate::proof::{push_len_prefixed, shake256_32};
+use crate::proof::{push_len_prefixed, shake256_32, RequestBoundIdentity};
 use crate::purposes::{AUTH_DELEGATION_V1, AUTH_DELEGATION_V2};
+use subtle::ConstantTimeEq;
+
+/// Monotonic revision counter tracking changes to a relying party's trust state
+/// (enrolled principals, key revocations, delegation revocations, or key-domain
+/// exclusions). Cached [`VerifiedDelegation`] handles record the revision (and
+/// canonical principal-set digest) they were verified under and fail closed with
+/// [`AuthError::TrustChanged`] the instant the relying party's trust state moves.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct TrustRevision(pub u64);
+
+impl TrustRevision {
+    /// Initial revision (`0`).
+    pub const INITIAL: Self = Self(0);
+
+    /// Return the next monotonic revision (`self.0 + 1`).
+    pub fn next(self) -> Self {
+        Self(self.0.checked_add(1).expect("trust revision overflow"))
+    }
+}
+
+fn canonical_principal_set_digest(principals: &[Vec<u8>]) -> [u8; 32] {
+    let mut sorted: Vec<&[u8]> = principals.iter().map(Vec::as_slice).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut buf = Vec::with_capacity(32 + sorted.len() * 64);
+    push_len_prefixed(&mut buf, b"aethel-auth/principal-set/v1");
+    buf.extend_from_slice(&(sorted.len() as u32).to_be_bytes());
+    for p in sorted {
+        push_len_prefixed(&mut buf, p);
+    }
+    shake256_32(&buf)
+}
+
+/// Relying-party trust directory maintaining enrolled principals, revocations,
+/// excluded validator/settlement key domains, and an automatic monotonic
+/// [`TrustRevision`] that invalidates cached [`VerifiedDelegation`] decisions
+/// on any trust mutation.
+#[derive(Debug, Clone, Default)]
+pub struct TrustDirectory {
+    revision: TrustRevision,
+    principals: Vec<Vec<u8>>,
+    revoked_keys: std::collections::BTreeSet<Vec<u8>>,
+    revoked_delegations: std::collections::BTreeSet<[u8; 32]>,
+    forbidden_validator_or_settlement_keys: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl TrustDirectory {
+    /// Empty trust directory at [`TrustRevision::INITIAL`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current monotonic trust revision.
+    pub fn revision(&self) -> TrustRevision {
+        self.revision
+    }
+
+    /// Recognised principal keys.
+    pub fn principals(&self) -> &[Vec<u8>] {
+        &self.principals
+    }
+
+    /// Revoked public keys.
+    pub fn revoked_keys(&self) -> &std::collections::BTreeSet<Vec<u8>> {
+        &self.revoked_keys
+    }
+
+    /// Revoked delegation IDs.
+    pub fn revoked_delegations(&self) -> &std::collections::BTreeSet<[u8; 32]> {
+        &self.revoked_delegations
+    }
+
+    /// Register a validator consensus or wallet settlement public key that MUST
+    /// NEVER appear as an agent delegation principal, delegate, or approver.
+    /// Bumps [`Self::revision`].
+    pub fn forbid_external_domain_key(&mut self, public_key: Vec<u8>) -> Result<TrustRevision, AuthError> {
+        if self.principals.contains(&public_key) {
+            return Err(AuthError::KeyRoleConflict);
+        }
+        if self.forbidden_validator_or_settlement_keys.insert(public_key) {
+            self.revision = self.revision.next();
+        }
+        Ok(self.revision)
+    }
+
+    /// Enrol a principal public key. Refuses keys registered in validator or
+    /// settlement domains with [`AuthError::KeyRoleConflict`]. Bumps [`Self::revision`].
+    pub fn enroll_principal(&mut self, principal_key: Vec<u8>) -> Result<TrustRevision, AuthError> {
+        if self.forbidden_validator_or_settlement_keys.contains(&principal_key) {
+            return Err(AuthError::KeyRoleConflict);
+        }
+        if !self.principals.contains(&principal_key) {
+            self.principals.push(principal_key);
+            self.revision = self.revision.next();
+        }
+        Ok(self.revision)
+    }
+
+    /// Remove an enrolled principal public key, bumping [`Self::revision`] so
+    /// all cached [`VerifiedDelegation`] handles issued under the old trust view
+    /// fail closed immediately.
+    pub fn remove_principal(&mut self, principal_key: &[u8]) -> TrustRevision {
+        let before = self.principals.len();
+        self.principals.retain(|k| k.as_slice() != principal_key);
+        if self.principals.len() != before {
+            self.revision = self.revision.next();
+        }
+        self.revision
+    }
+
+    /// Record a verified key revocation, bumping [`Self::revision`].
+    pub fn revoke_key(&mut self, public_key: Vec<u8>) -> TrustRevision {
+        if self.revoked_keys.insert(public_key) {
+            self.revision = self.revision.next();
+        }
+        self.revision
+    }
+
+    /// Record a verified delegation revocation, bumping [`Self::revision`].
+    pub fn revoke_delegation(&mut self, delegation_id: [u8; 32]) -> TrustRevision {
+        if self.revoked_delegations.insert(delegation_id) {
+            self.revision = self.revision.next();
+        }
+        self.revision
+    }
+
+    fn ensure_no_domain_conflict(&self, delegation: &Delegation) -> Result<(), AuthError> {
+        if self.forbidden_validator_or_settlement_keys.contains(&delegation.principal_key)
+            || self.forbidden_validator_or_settlement_keys.contains(&delegation.delegate_key)
+            || delegation
+                .bounds
+                .approvers
+                .iter()
+                .any(|a| self.forbidden_validator_or_settlement_keys.contains(a))
+        {
+            return Err(AuthError::KeyRoleConflict);
+        }
+        Ok(())
+    }
+
+    /// Verify a [`Delegation`] against this directory's current trust state and
+    /// bind the resulting [`VerifiedDelegation`] to [`Self::revision`].
+    pub fn verify_delegation(
+        &self,
+        delegation: &Delegation,
+        expected_audience: &[u8],
+        now: u64,
+    ) -> Result<VerifiedDelegation, AuthError> {
+        self.ensure_no_domain_conflict(delegation)?;
+        VerifiedDelegation::verify_at_revision(
+            delegation,
+            expected_audience,
+            &self.principals,
+            &self.revoked_keys,
+            &self.revoked_delegations,
+            self.revision,
+            now,
+        )
+    }
+
+    /// Authorise a cached [`VerifiedDelegation`] against this directory,
+    /// immediately rejecting stale handles with [`AuthError::TrustChanged`] if
+    /// [`Self::revision`] or the principal set changed since `verify_delegation`.
+    pub fn authorise_cached(
+        &self,
+        cached: &VerifiedDelegation,
+        expected_audience: &[u8],
+        delegate_key: &[u8],
+        action: &[u8],
+        amount: Option<u128>,
+        now: u64,
+    ) -> Result<RemainingObligations, AuthError> {
+        if self.forbidden_validator_or_settlement_keys.contains(cached.principal_key())
+            || self.forbidden_validator_or_settlement_keys.contains(cached.delegate_key())
+            || cached
+                .bounds
+                .approvers
+                .iter()
+                .any(|a| self.forbidden_validator_or_settlement_keys.contains(a))
+        {
+            return Err(AuthError::KeyRoleConflict);
+        }
+        cached.authorise_at_revision(
+            expected_audience,
+            &self.principals,
+            &self.revoked_keys,
+            &self.revoked_delegations,
+            self.revision,
+            delegate_key,
+            action,
+            amount,
+            now,
+        )
+    }
+
+    /// Authorise a **privileged** delegated request, requiring both an
+    /// unforgeable [`RequestBoundIdentity`] matching `expected_request_digest`
+    /// and a live [`VerifiedDelegation`] matching [`Self::revision`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorise_privileged_cached(
+        &self,
+        cached: &VerifiedDelegation,
+        caller: &RequestBoundIdentity,
+        expected_audience: &[u8],
+        expected_request_digest: &[u8; 32],
+        action: &[u8],
+        amount: Option<u128>,
+        now: u64,
+    ) -> Result<RemainingObligations, AuthError> {
+        if bool::from(expected_request_digest.ct_eq(&[0u8; 32])) {
+            return Err(AuthError::RequestBindingRequired);
+        }
+        if !bool::from(caller.request_digest().ct_eq(expected_request_digest)) {
+            return Err(AuthError::RequestMismatch);
+        }
+        if caller.audience() != expected_audience {
+            return Err(AuthError::AudienceMismatch);
+        }
+        self.authorise_cached(
+            cached,
+            expected_audience,
+            caller.public_key(),
+            action,
+            amount,
+            now,
+        )
+    }
+}
 
 /// The most approvers a delegation may name.
 pub const MAX_APPROVERS: usize = 8;
@@ -616,6 +845,8 @@ pub struct VerifiedDelegation {
     bounds: Bounds,
     not_before: u64,
     expires_at: u64,
+    principal_set_digest: [u8; 32],
+    verified_revision: Option<TrustRevision>,
 }
 
 impl VerifiedDelegation {
@@ -626,14 +857,58 @@ impl VerifiedDelegation {
     /// nor the delegation id is revoked, then [`verify_delegation`] (fields,
     /// audience, window, signature). Errors are those of [`authorise`].
     ///
-    /// `principals` is checked here and not again by a re-check, which has no
-    /// such argument.
+    /// `principals` is checked here and its canonical digest is recorded on the
+    /// handle; prefer [`Self::verify_at_revision`] + [`Self::authorise_at_revision`]
+    /// (or [`TrustDirectory`]) so trust changes invalidate cached handles
+    /// automatically.
     pub fn verify<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
         delegation: &Delegation,
         expected_audience: &[u8],
         principals: &[Vec<u8>],
         revoked: &R,
         revoked_delegations: &D,
+        now: u64,
+    ) -> Result<Self, AuthError> {
+        Self::verify_inner(
+            delegation,
+            expected_audience,
+            principals,
+            revoked,
+            revoked_delegations,
+            None,
+            now,
+        )
+    }
+
+    /// Verify a delegation at a specific [`TrustRevision`], recording both the
+    /// revision and the canonical `principals` digest on the returned handle.
+    pub fn verify_at_revision<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+        delegation: &Delegation,
+        expected_audience: &[u8],
+        principals: &[Vec<u8>],
+        revoked: &R,
+        revoked_delegations: &D,
+        revision: TrustRevision,
+        now: u64,
+    ) -> Result<Self, AuthError> {
+        Self::verify_inner(
+            delegation,
+            expected_audience,
+            principals,
+            revoked,
+            revoked_delegations,
+            Some(revision),
+            now,
+        )
+    }
+
+    fn verify_inner<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+        delegation: &Delegation,
+        expected_audience: &[u8],
+        principals: &[Vec<u8>],
+        revoked: &R,
+        revoked_delegations: &D,
+        verified_revision: Option<TrustRevision>,
         now: u64,
     ) -> Result<Self, AuthError> {
         // Set membership before the signature: both are cheap, and the public
@@ -660,6 +935,8 @@ impl VerifiedDelegation {
             bounds: delegation.bounds.clone(),
             not_before: delegation.not_before,
             expires_at: delegation.expires_at,
+            principal_set_digest: canonical_principal_set_digest(principals),
+            verified_revision,
         })
     }
 
@@ -747,6 +1024,71 @@ impl VerifiedDelegation {
         })
     }
 
+    /// Re-check standing conditions **and** invalidate the cached handle with
+    /// [`AuthError::TrustChanged`] if `current_revision` differs from the
+    /// revision recorded at [`Self::verify_at_revision`] or if `principals`
+    /// changed since verification.
+    pub fn recheck_at_revision<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+        &self,
+        expected_audience: &[u8],
+        principals: &[Vec<u8>],
+        revoked: &R,
+        revoked_delegations: &D,
+        current_revision: TrustRevision,
+        now: u64,
+    ) -> Result<(), AuthError> {
+        self.recheck(expected_audience, revoked, revoked_delegations, now)?;
+        if self.verified_revision != Some(current_revision) {
+            return Err(AuthError::TrustChanged);
+        }
+        let current_digest = canonical_principal_set_digest(principals);
+        if !bool::from(self.principal_set_digest.ct_eq(&current_digest))
+            || !principals.contains(&self.principal_key)
+        {
+            return Err(AuthError::TrustChanged);
+        }
+        Ok(())
+    }
+
+    /// Authorise a delegated attempt while enforcing [`Self::recheck_at_revision`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorise_at_revision<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+        &self,
+        expected_audience: &[u8],
+        principals: &[Vec<u8>],
+        revoked: &R,
+        revoked_delegations: &D,
+        current_revision: TrustRevision,
+        delegate_key: &[u8],
+        action: &[u8],
+        amount: Option<u128>,
+        now: u64,
+    ) -> Result<RemainingObligations, AuthError> {
+        self.recheck_at_revision(
+            expected_audience,
+            principals,
+            revoked,
+            revoked_delegations,
+            current_revision,
+            now,
+        )?;
+        self.authorise(
+            expected_audience,
+            revoked,
+            revoked_delegations,
+            delegate_key,
+            action,
+            amount,
+            now,
+        )
+    }
+
+    /// The [`TrustRevision`] this handle was verified at, if created via
+    /// [`Self::verify_at_revision`] or [`TrustDirectory::verify_delegation`].
+    pub fn verified_revision(&self) -> Option<TrustRevision> {
+        self.verified_revision
+    }
+
     /// The [`Delegation::id`] of the verified delegation.
     pub fn id(&self) -> [u8; 32] {
         self.id
@@ -761,4 +1103,42 @@ impl VerifiedDelegation {
     pub fn delegate_key(&self) -> &[u8] {
         &self.delegate_key
     }
+}
+
+/// Authorise a **privileged** delegated operation end-to-end, requiring an
+/// unforgeable [`RequestBoundIdentity`] whose signed `request_digest` matches
+/// the server-computed non-zero `expected_request_digest`.
+#[allow(clippy::too_many_arguments)]
+pub fn authorise_privileged<R: RevokedKeys + ?Sized, D: RevokedDelegations + ?Sized>(
+    delegation: &Delegation,
+    caller: &RequestBoundIdentity,
+    expected_audience: &[u8],
+    expected_request_digest: &[u8; 32],
+    principals: &[Vec<u8>],
+    revoked: &R,
+    revoked_delegations: &D,
+    action: &[u8],
+    amount: Option<u128>,
+    now: u64,
+) -> Result<RemainingObligations, AuthError> {
+    if bool::from(expected_request_digest.ct_eq(&[0u8; 32])) {
+        return Err(AuthError::RequestBindingRequired);
+    }
+    if !bool::from(caller.request_digest().ct_eq(expected_request_digest)) {
+        return Err(AuthError::RequestMismatch);
+    }
+    if caller.audience() != expected_audience {
+        return Err(AuthError::AudienceMismatch);
+    }
+    authorise(
+        delegation,
+        expected_audience,
+        principals,
+        revoked,
+        revoked_delegations,
+        caller.public_key(),
+        action,
+        amount,
+        now,
+    )
 }

@@ -109,6 +109,68 @@ pub struct AuthenticatedIdentity {
     pub session_commitment: Option<[u8; 32]>,
 }
 
+/// Unforgeable proof witness that a caller authenticated with a **non-zero
+/// request-bound** [`LoginProof`] or [`StepUpProof`].
+///
+/// All fields are private and there is no `Deserialize` implementation: the
+/// only way to obtain a [`RequestBoundIdentity`] is via
+/// [`verify_privileged_login`] or [`verify_privileged_step_up`], making it a
+/// compile-time invariant that [`crate::authorise_privileged`] cannot be called
+/// with an unbound proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestBoundIdentity {
+    identity: AuthenticatedIdentity,
+    request_digest: [u8; 32],
+}
+
+impl RequestBoundIdentity {
+    /// The underlying verified [`AuthenticatedIdentity`].
+    pub fn identity(&self) -> &AuthenticatedIdentity {
+        &self.identity
+    }
+
+    /// The authenticated caller's ML-DSA-65 public key.
+    pub fn public_key(&self) -> &[u8] {
+        &self.identity.public_key
+    }
+
+    /// The verified audience.
+    pub fn audience(&self) -> &[u8] {
+        &self.identity.audience
+    }
+
+    /// The exact non-zero 32-byte request/action digest bound into the verified signature.
+    pub fn request_digest(&self) -> &[u8; 32] {
+        &self.request_digest
+    }
+}
+
+/// Canonical length-prefixed `SHAKE-256` request digest helper for binding
+/// [`LoginProof`], [`StepUpProof`], and [`crate::Approval`] statements to an
+/// exact HTTP/RPC operation (`method`, `path_and_query`, `body`, and optional
+/// server/channel `binding`).
+pub fn compute_request_digest(
+    method: &[u8],
+    path_and_query: &[u8],
+    body: &[u8],
+    binding: Option<&[u8]>,
+) -> [u8; 32] {
+    let body_hash = shake256_32(body);
+    let mut buf = Vec::with_capacity(96 + method.len() + path_and_query.len());
+    push_len_prefixed(&mut buf, b"aethel-auth/request-digest/v1");
+    push_len_prefixed(&mut buf, method);
+    push_len_prefixed(&mut buf, path_and_query);
+    push_len_prefixed(&mut buf, &body_hash);
+    match binding {
+        Some(b) => {
+            buf.push(1);
+            push_len_prefixed(&mut buf, b);
+        }
+        None => buf.push(0),
+    }
+    shake256_32(&buf)
+}
+
 /// A client-asserted login proof.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,6 +490,39 @@ pub async fn verify_login_for_request<R: RevokedKeys + ?Sized, N: NonceStore>(
     .await
 }
 
+/// Verify a login proof for a **privileged operation**, enforcing mandatory
+/// non-zero request binding and returning an unforgeable [`RequestBoundIdentity`].
+///
+/// Fails closed with [`AuthError::RequestBindingRequired`] if:
+/// - `expected_request_digest` is the all-zero `[0u8; 32]` placeholder, or
+/// - `proof.request_digest` is `None` (unbound proof).
+///
+/// Fails with [`AuthError::RequestMismatch`] if `proof.request_digest` is
+/// `Some(d)` with `d != expected_request_digest` (constant-time).
+pub async fn verify_privileged_login<R: RevokedKeys + ?Sized, N: NonceStore>(
+    proof: &LoginProof,
+    params: VerifyParams<'_>,
+    expected_request_digest: &[u8; 32],
+    revoked: &R,
+    nonces: &N,
+) -> Result<RequestBoundIdentity, AuthError> {
+    if bool::from(expected_request_digest.ct_eq(&[0u8; 32])) || proof.request_digest.is_none() {
+        return Err(AuthError::RequestBindingRequired);
+    }
+    let identity = verify_login_inner(
+        proof,
+        params,
+        Some(expected_request_digest),
+        revoked,
+        nonces,
+    )
+    .await?;
+    Ok(RequestBoundIdentity {
+        identity,
+        request_digest: *expected_request_digest,
+    })
+}
+
 /// One implementation for both entry points, so the bound and unbound checks
 /// cannot drift apart.
 async fn verify_login_inner<R: RevokedKeys + ?Sized, N: NonceStore>(
@@ -628,5 +723,25 @@ pub async fn verify_step_up<R: RevokedKeys + ?Sized, N: NonceStore>(
         strength: AuthStrength::Proven,
         method: AuthMethod::StepUp,
         session_commitment: None,
+    })
+}
+
+/// Verify a [`StepUpProof`] for a privileged operation, refusing an all-zero
+/// `expected_action_digest` with [`AuthError::RequestBindingRequired`] and
+/// returning an unforgeable [`RequestBoundIdentity`].
+pub async fn verify_privileged_step_up<R: RevokedKeys + ?Sized, N: NonceStore>(
+    proof: &StepUpProof,
+    params: VerifyParams<'_>,
+    expected_action_digest: &[u8; 32],
+    revoked: &R,
+    nonces: &N,
+) -> Result<RequestBoundIdentity, AuthError> {
+    if bool::from(expected_action_digest.ct_eq(&[0u8; 32])) {
+        return Err(AuthError::RequestBindingRequired);
+    }
+    let identity = verify_step_up(proof, params, expected_action_digest, revoked, nonces).await?;
+    Ok(RequestBoundIdentity {
+        identity,
+        request_digest: *expected_action_digest,
     })
 }

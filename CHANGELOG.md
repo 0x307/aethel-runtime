@@ -3,6 +3,10 @@
 All notable changes to this crate are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - 2026-12-10
+
+- Requires aethel-core 0.8.0.
+
 ## [0.3.3] - 2026-10-23
 
 **Security, and an MSRV raise from Rust 1.85 to 1.87.** No change to the API, the wire
