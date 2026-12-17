@@ -25,14 +25,14 @@ dependencies = [
 
 [[package]]
 name = "aethel-auth"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aethel-core",
  "criterion",
  "ctutils",
  "idna",
  "p256",
- "pqc-sig 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "pqc-sig 0.6.0",
  "proptest",
  "serde",
  "serde_json",
@@ -63,7 +63,7 @@ dependencies = [
  "chacha20poly1305",
  "ml-dsa",
  "p256",
- "pqc-sig 0.6.0",
+ "pqc-sig 0.6.1",
  "rand_core 0.6.4",
  "serde",
  "sha3",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "aethel-vault"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aethel-core",
  "bincode",
@@ -1576,6 +1576,8 @@ dependencies = [
 [[package]]
 name = "pqc-sig"
 version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f8e1f97ff15cdf647a282e0b545f53de408ff09b6d3039869b7daaa6333ddeb"
 dependencies = [
  "base64ct",
  "bs58",
@@ -1592,9 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-sig"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f8e1f97ff15cdf647a282e0b545f53de408ff09b6d3039869b7daaa6333ddeb"
+version = "0.6.1"
 dependencies = [
  "base64ct",
  "bs58",

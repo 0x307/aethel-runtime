@@ -3,6 +3,10 @@
 All notable changes to this crate are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1] - 2026-12-17
+
+- Documentation and metadata refresh: README banner and links (0x307.com/crates). No API or code change.
+
 ## [0.4.0] - 2026-12-10
 
 - Requires aethel-core 0.8.0.

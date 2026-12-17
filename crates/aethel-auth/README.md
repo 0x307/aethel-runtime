@@ -1,5 +1,7 @@
 # aethel-auth: delegated authority for agents
 
+Part of the [Hx4 Open-Source Primitives](https://0x307.com/crates), memory-safe Rust and WebAssembly cryptography built by 0x307.
+
 > **Tier:** Preview · **MSRV:** 1.89 · **License:** Apache-2.0 · AI-reviewed, fuzzed, scanned; not a third-party audit, see [the crate family](#the-0x307-crate-family)
 
 **Crate: `aethel-auth`. Repository: `aethel-runtime`.**
