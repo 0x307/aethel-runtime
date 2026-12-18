@@ -3,7 +3,7 @@
 All notable changes to this crate are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-18
 
 **Security (`fhe-state`).** Found by an internal audit (ARUN-02).
 
