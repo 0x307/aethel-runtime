@@ -3,6 +3,27 @@
 All notable changes to this crate are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+**Security (`fhe-state`).** Found by an internal audit (ARUN-02).
+
+### Fixed
+
+- **Self-transfer minted funds.** `homomorphic_transfer` with the same vault as sender and
+  receiver wrote the debited balance and then overwrote it with the credited one, adding the
+  transfer amount to the vault. It now returns the new `ERR_SAME_VAULT` (7). The authenticated
+  transfer functions go through the same path and get the same check.
+- **Duplicate registration.** Registering a vault ID that already exists, through
+  `register_vault_ciphertext` or `register_vault_with_identity`, appended a second entry that
+  transfers never reached. Because the plain path takes any 32 bytes, someone could also
+  register an identity's derived vault ID before its owner did, so the owner's deposit landed
+  in the unreachable entry. Both paths now return the new `ERR_ALREADY_REGISTERED` (8), and
+  `import_vault_state` rejects a snapshot that repeats a vault ID with `ERR_DESER`.
+- **Null pointers across `extern "C"`.** The exports passed caller pointers straight to
+  `slice::from_raw_parts`, which is undefined behaviour for a null pointer even at length 0.
+  A null pointer with length 0 is now read as empty, and with a non-zero length returns the
+  new `ERR_NULL_POINTER` (9).
+
 ## [0.4.1] - 2026-12-17
 
 - Documentation and metadata refresh: README banner and links (0x307.com/crates). No API or code change.

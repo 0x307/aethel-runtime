@@ -360,6 +360,97 @@ fn test_context_tag_generation() {
 // section lives inside one `#[cfg(feature = "fhe-state")]` module because
 // an inner `#![cfg(...)]` attribute is only permitted at the very start of
 // a file, and this file has real tests above this point.
+/// Guards that run before any FHE arithmetic, so they need no `ServerKey`
+/// and no key generation.
+#[cfg(feature = "fhe-state")]
+mod fhe_state_guard_tests {
+    use aethel_vault::vault;
+
+    /// A transfer from a vault to itself is refused. Before the fix it wrote
+    /// `balance - amount` and then overwrote it with `balance + amount`.
+    #[test]
+    fn test_self_transfer_is_refused() {
+        let id = [5u8; 32];
+        assert_eq!(vault::vault_register_from_bytes(&id, b"ct"), aethel_vault::ERR_OK);
+        assert_eq!(
+            vault::vault_transfer_from_bytes(&id, &id, b"amount"),
+            aethel_vault::ERR_SAME_VAULT
+        );
+        // Positive control: distinct registered vaults get past the guard and
+        // stop at the missing ServerKey instead.
+        let other = [6u8; 32];
+        assert_eq!(vault::vault_register_from_bytes(&other, b"ct"), aethel_vault::ERR_OK);
+        assert_eq!(
+            vault::vault_transfer_from_bytes(&id, &other, b"amount"),
+            aethel_vault::ERR_INVALID_KEY
+        );
+    }
+
+    /// A second registration of the same vault ID is refused rather than
+    /// appended as a shadow entry.
+    #[test]
+    fn test_duplicate_registration_is_refused() {
+        let id = [9u8; 32];
+        assert_eq!(vault::vault_register_from_bytes(&id, b"first"), aethel_vault::ERR_OK);
+        assert_eq!(
+            vault::vault_register_from_bytes(&id, b"second"),
+            aethel_vault::ERR_ALREADY_REGISTERED
+        );
+        assert_eq!(vault::vault_get_balance(&id).as_deref(), Some(&b"first"[..]));
+    }
+
+    /// Nobody can claim an identity's derived vault ID through the plain path
+    /// before the owner registers it.
+    #[test]
+    fn test_identity_vault_id_cannot_be_squatted() {
+        let identity = aethel_core::MasterIdentity::from_seed(&[3u8; 32]);
+        let projection = identity.project_at_context(b"squat-test-ctx", &[4u8; 32]);
+        let derived = vault::derive_vault_id(&projection.to_bytes());
+        assert_eq!(vault::vault_register_from_bytes(&derived, b"squatter"), aethel_vault::ERR_OK);
+        assert_eq!(
+            aethel_vault::register_vault_with_identity(&projection.to_bytes(), b"owner"),
+            Err(aethel_vault::ERR_ALREADY_REGISTERED)
+        );
+    }
+
+    /// A snapshot that repeats a vault ID is rejected on import.
+    #[test]
+    fn test_import_rejects_duplicate_ids() {
+        let id = [1u8; 32];
+        assert_eq!(vault::vault_register_from_bytes(&id, b"a"), aethel_vault::ERR_OK);
+        let good = vault::vault_export_state();
+        assert_eq!(vault::vault_import_state(&good), aethel_vault::ERR_OK);
+
+        let state = aethel_vault::VaultState {
+            balances: vec![(id, b"a".to_vec()), (id, b"b".to_vec())],
+            identity_projections: vec![],
+        };
+        let mut bad = vec![good[0]];
+        bad.extend(bincode::serialize(&state).unwrap());
+        assert_eq!(vault::vault_import_state(&bad), aethel_vault::ERR_DESER);
+    }
+
+    /// Null pointers across the `extern "C"` boundary are handled instead of
+    /// reaching `slice::from_raw_parts`.
+    #[test]
+    fn test_null_pointers_are_handled() {
+        let ct = b"ct";
+        assert_eq!(
+            vault::register_vault_ciphertext(core::ptr::null(), 32, ct.as_ptr(), ct.len()),
+            aethel_vault::ERR_NULL_POINTER
+        );
+        // Null with length 0 reads as empty, which then fails the 32-byte check.
+        assert_eq!(
+            vault::register_vault_ciphertext(core::ptr::null(), 0, ct.as_ptr(), ct.len()),
+            aethel_vault::ERR_DESER
+        );
+        assert_eq!(
+            vault::import_vault_state(core::ptr::null(), 0),
+            aethel_vault::ERR_DESER
+        );
+    }
+}
+
 #[cfg(feature = "fhe-state")]
 mod fhe_state_tests {
 

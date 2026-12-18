@@ -161,6 +161,51 @@ pub const ERR_UNAUTHORIZED: u32 = 5;
 /// wire-decoded projection not matching the one `sender_id` was registered
 /// with) — see that function's docs for the full order of checks.
 pub const ERR_WIRE_VERIFY_FAILED: u32 = 6;
+/// Sender and receiver are the same vault. Refused because the transfer
+/// writes the sender's new balance and then the receiver's, so with one vault
+/// on both sides the second write (`balance + amount`) would replace the
+/// first (`balance - amount`) and mint `amount`.
+pub const ERR_SAME_VAULT: u32 = 7;
+/// A vault with this ID is already registered. Refused so a second
+/// registration cannot shadow the first, and so nobody can claim an
+/// identity's derived vault ID before its owner registers it.
+pub const ERR_ALREADY_REGISTERED: u32 = 8;
+/// A null pointer was passed with a non-zero length across the `extern "C"`
+/// boundary.
+pub const ERR_NULL_POINTER: u32 = 9;
+
+/// Build a byte slice from a raw `(ptr, len)` pair handed across the
+/// `extern "C"` boundary.
+///
+/// `core::slice::from_raw_parts` requires a non-null pointer even for an empty
+/// slice, so a null pointer with `len == 0` maps to the empty slice and a null
+/// pointer with `len > 0` is refused with [`ERR_NULL_POINTER`].
+///
+/// # Safety
+///
+/// If `ptr` is non-null it must be valid for reads of `len` bytes for the
+/// lifetime of the returned slice, as for `core::slice::from_raw_parts`.
+#[cfg(feature = "fhe-state")]
+unsafe fn ffi_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], u32> {
+    if ptr.is_null() {
+        if len == 0 {
+            Ok(&[])
+        } else {
+            Err(ERR_NULL_POINTER)
+        }
+    } else {
+        Ok(core::slice::from_raw_parts(ptr, len))
+    }
+}
+
+/// True if any 32-byte vault ID appears more than once.
+#[cfg(feature = "fhe-state")]
+fn has_duplicate_ids(entries: &[([u8; 32], Vec<u8>)]) -> bool {
+    entries
+        .iter()
+        .enumerate()
+        .any(|(i, (id, _))| entries[..i].iter().any(|(earlier, _)| earlier == id))
+}
 
 // ── Vault ID Derivation (always available — sha3 + aethel-core only) ───────
 
@@ -500,7 +545,10 @@ fn do_homomorphic_transfer(
 #[no_mangle]
 #[cfg(feature = "fhe-state")]
 pub extern "C" fn init_vault(server_key_bytes_ptr: *const u8, len: usize) -> u32 {
-    let key_bytes = unsafe { core::slice::from_raw_parts(server_key_bytes_ptr, len) };
+    let key_bytes = match unsafe { ffi_slice(server_key_bytes_ptr, len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
 
     // On native: validate by deserializing
     #[cfg(not(target_arch = "wasm32"))]
@@ -534,6 +582,8 @@ pub extern "C" fn init_vault(_server_key_bytes_ptr: *const u8, _len: usize) -> u
 ///
 /// - `ERR_OK` (0) on success
 /// - `ERR_DESER` (3) if vault_id is not 32 bytes
+/// - `ERR_ALREADY_REGISTERED` (8) if a vault with this ID already exists
+/// - `ERR_NULL_POINTER` (9) for a null pointer with a non-zero length
 #[no_mangle]
 #[cfg(feature = "fhe-state")]
 pub extern "C" fn register_vault_ciphertext(
@@ -542,8 +592,14 @@ pub extern "C" fn register_vault_ciphertext(
     initial_ct_ptr: *const u8,
     initial_ct_len: usize,
 ) -> u32 {
-    let vault_id_slice = unsafe { core::slice::from_raw_parts(vault_id_ptr, vault_id_len) };
-    let ct_bytes = unsafe { core::slice::from_raw_parts(initial_ct_ptr, initial_ct_len) };
+    let vault_id_slice = match unsafe { ffi_slice(vault_id_ptr, vault_id_len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let ct_bytes = match unsafe { ffi_slice(initial_ct_ptr, initial_ct_len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
 
     if vault_id_slice.len() != 32 {
         return ERR_DESER;
@@ -553,10 +609,12 @@ pub extern "C" fn register_vault_ciphertext(
     vault_id.copy_from_slice(vault_id_slice);
 
     with_state_mut(|state| {
+        if state.balances.iter().any(|(id, _)| *id == vault_id) {
+            return ERR_ALREADY_REGISTERED;
+        }
         state.balances.push((vault_id, ct_bytes.to_vec()));
-    });
-
-    ERR_OK
+        ERR_OK
+    })
 }
 
 /// `fhe-state` disabled: no ledger state exists to register into.
@@ -582,6 +640,8 @@ pub extern "C" fn register_vault_ciphertext(
 /// - `ERR_INVALID_KEY` (4) if ServerKey not initialized (native only)
 /// - `ERR_NOT_FOUND` (1) if sender or receiver vault not registered
 /// - `ERR_DESER` (3) if any ciphertext is malformed
+/// - `ERR_SAME_VAULT` (7) if sender and receiver are the same vault
+/// - `ERR_NULL_POINTER` (9) for a null pointer with a non-zero length
 #[no_mangle]
 #[cfg(feature = "fhe-state")]
 pub extern "C" fn homomorphic_transfer(
@@ -592,10 +652,18 @@ pub extern "C" fn homomorphic_transfer(
     transfer_ct_ptr: *const u8,
     transfer_ct_len: usize,
 ) -> u32 {
-    let sender_id_slice = unsafe { core::slice::from_raw_parts(sender_id_ptr, sender_id_len) };
-    let receiver_id_slice =
-        unsafe { core::slice::from_raw_parts(receiver_id_ptr, receiver_id_len) };
-    let transfer_ct = unsafe { core::slice::from_raw_parts(transfer_ct_ptr, transfer_ct_len) };
+    let sender_id_slice = match unsafe { ffi_slice(sender_id_ptr, sender_id_len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let receiver_id_slice = match unsafe { ffi_slice(receiver_id_ptr, receiver_id_len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let transfer_ct = match unsafe { ffi_slice(transfer_ct_ptr, transfer_ct_len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
 
     if sender_id_slice.len() != 32 || receiver_id_slice.len() != 32 {
         return ERR_DESER;
@@ -605,6 +673,12 @@ pub extern "C" fn homomorphic_transfer(
     let mut receiver_id = [0u8; 32];
     sender_id.copy_from_slice(sender_id_slice);
     receiver_id.copy_from_slice(receiver_id_slice);
+
+    // One vault on both sides would have its debited balance overwritten by
+    // the credited one below, minting the transfer amount.
+    if sender_id == receiver_id {
+        return ERR_SAME_VAULT;
+    }
 
     // Find sender and receiver indices
     let indices_opt: Option<(usize, usize)> = STATE.with(|s| {
@@ -742,11 +816,16 @@ pub extern "C" fn export_vault_state_ptr() -> *const u8 {
 /// # Returns
 ///
 /// - `ERR_OK` (0) on success
-/// - `ERR_DESER` (3) if the version byte is unrecognized or deserialization fails
+/// - `ERR_DESER` (3) if the version byte is unrecognized, deserialization
+///   fails, or the snapshot repeats a vault ID
+/// - `ERR_NULL_POINTER` (9) for a null pointer with a non-zero length
 #[no_mangle]
 #[cfg(feature = "fhe-state")]
 pub extern "C" fn import_vault_state(state_bytes_ptr: *const u8, len: usize) -> u32 {
-    let state_bytes = unsafe { core::slice::from_raw_parts(state_bytes_ptr, len) };
+    let state_bytes = match unsafe { ffi_slice(state_bytes_ptr, len) } {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
 
     if state_bytes.is_empty() || state_bytes[0] != VAULT_STATE_VERSION {
         return ERR_DESER;
@@ -756,6 +835,12 @@ pub extern "C" fn import_vault_state(state_bytes_ptr: *const u8, len: usize) -> 
         Ok(s) => s,
         Err(_) => return ERR_DESER,
     };
+    // A snapshot with a repeated vault ID would bring back the shadow entries
+    // registration now refuses.
+    if has_duplicate_ids(&new_state.balances) || has_duplicate_ids(&new_state.identity_projections)
+    {
+        return ERR_DESER;
+    }
     STATE.with(|s| {
         *s.borrow_mut() = Some(new_state);
     });
@@ -831,6 +916,8 @@ pub fn vault_get_balance(vault_id: &[u8]) -> Option<Vec<u8>> {
 /// - `Ok(vault_id)` on success
 /// - `Err(ERR_DESER)` if `projection_bytes` does not decode as an
 ///   `aethel_core::EphemeralProjection`
+/// - `Err(ERR_ALREADY_REGISTERED)` if the derived vault ID is already
+///   registered, by either registration path
 #[cfg(feature = "fhe-state")]
 pub fn register_vault_with_identity(
     projection_bytes: &[u8],
@@ -843,13 +930,17 @@ pub fn register_vault_with_identity(
     let vault_id = derive_vault_id(projection_bytes);
 
     with_state_mut(|state| {
+        if state.balances.iter().any(|(id, _)| *id == vault_id)
+            || state.identity_projections.iter().any(|(id, _)| *id == vault_id)
+        {
+            return Err(ERR_ALREADY_REGISTERED);
+        }
         state.balances.push((vault_id, initial_balance_ct.to_vec()));
         state
             .identity_projections
             .push((vault_id, projection_bytes.to_vec()));
-    });
-
-    Ok(vault_id)
+        Ok(vault_id)
+    })
 }
 
 /// Execute an authenticated homomorphic transfer.
