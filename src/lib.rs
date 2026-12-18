@@ -219,8 +219,9 @@ pub mod sdk;
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
 pub use vault::{
-    derive_vault_id, ERR_DESER, ERR_INSUFFICIENT_BALANCE, ERR_INVALID_KEY, ERR_NOT_FOUND, ERR_OK,
-    ERR_UNAUTHORIZED, ERR_WIRE_VERIFY_FAILED,
+    derive_vault_id, ERR_ALREADY_REGISTERED, ERR_DESER, ERR_INSUFFICIENT_BALANCE, ERR_INVALID_KEY,
+    ERR_NOT_FOUND, ERR_NULL_POINTER, ERR_OK, ERR_SAME_VAULT, ERR_UNAUTHORIZED,
+    ERR_WIRE_VERIFY_FAILED,
 };
 
 #[cfg(feature = "fhe-state")]

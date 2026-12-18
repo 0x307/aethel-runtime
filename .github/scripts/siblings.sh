@@ -9,5 +9,5 @@ clone() {
   git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
     clone --quiet --depth 1 --branch "$2" "https://github.com/0x307/$1" "../$1"
 }
-clone aethel-core feat/pure-pqc-v0.8.0
-clone pqc-sig feat/pure-pqc-v0.6.0
+clone aethel-core main
+clone pqc-sig main
